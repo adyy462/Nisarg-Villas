@@ -39,7 +39,12 @@ export function Modal({ title, subtitle, onClose, children, wide = false }) {
     return () => { if (element?.open) element.close(); };
   }, []);
   return <dialog ref={ref} className={`nv-dialog ${wide ? 'wide' : ''}`} aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); closeRef.current(); }}
+    onCancel={event => {
+      // A file input also emits a bubbling cancel event when its picker closes.
+      // Only cancellation of this dialog itself should request closing it.
+      if (event.target !== ref.current) return;
+      event.preventDefault(); closeRef.current();
+    }}
     onClick={event => {
       if (event.target !== ref.current) return;
       const box = ref.current.getBoundingClientRect();
