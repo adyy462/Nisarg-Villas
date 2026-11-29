@@ -1,12 +1,13 @@
 {
   "name": "nisarg-villas-ledger",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
-    "check": "node scripts/check-data.mjs && node --test scripts/api.test.mjs"
+    "build:backend": "node scripts/build-apps-script.mjs",
+    "check": "node scripts/check-data.mjs && node --test scripts/api.test.mjs scripts/backend.test.mjs scripts/pending-journal.test.mjs"
   },
   "dependencies": {
     "react": "19.2.6",

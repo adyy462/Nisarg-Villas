@@ -1,0 +1,480 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { NisargEngine as Engine } from '../backend/engine.js';
+
+const now = '2026-11-29T10:00:00.000Z';
+const actor = { type: 'vercel-deployment', deployment: 'anonymous-test.vercel.app' };
+const row = (plotNo = 1) => [plotNo, 'Example owner', 'Example city', 100, 1076.39, 10, 1000, 600, 400, 250.25, 100.15, 350.4, 349.75, 299.85, 649.6, '', '', '', '', ''];
+const initial = () => ({ plots: [row()], plotDetails: [], transactions: [], enquiries: [], expenditures: [], documents: [] });
+const initialized = () => Engine.initialize(initial(), now);
+const options = { now, actor };
+const payment = (overrides = {}) => ({ id: 'payment-1', plotNo: 1, ledger: 'primary', date: '2026-11-29', mode: 'Cash', amount: 0.2, reference: 'Example; pipe | double::colon', note: '', ...overrides });
+const change = (snapshot, operation, payload, extra = {}) => Engine.applyMutation(snapshot, operation, payload, { ...options, ...extra });
+const source = await readFile(new URL('../apps-script/Code.gs', import.meta.url), 'utf8');
+const generated = await readFile(new URL('../apps-script/Engine.gs', import.meta.url), 'utf8');
+
+function harness() {
+  const data = {
+    sheets: [{ id: 10, title: 'Plot Master', maxRows: 1000, columns: 20, values: [] }, { id: 11, title: 'Unrelated notes', maxRows: 1000, columns: 2, values: [['Keep', 'untouched']] }],
+    properties: { SPREADSHEET_ID: 'synthetic_spreadsheet_1234567890', API_SECRET: '0123456789abcdef'.repeat(4), UPLOAD_FOLDER_ID: 'private_folder_1234567890', APP_ENVIRONMENT: 'test', WRITES_ENABLED: 'true' },
+    openCount: 0, batchCalls: 0, failNextBatch: false, lockBusy: false, locked: false,
+    files: [], fileCreates: 0, driveReads: 0, requests: [],
+  };
+  const copy = value => JSON.parse(JSON.stringify(value));
+  function sheetHandle(sheetId) {
+    const current = () => data.sheets.find(sheet => sheet.id === sheetId);
+    return {
+      getSheetId: () => sheetId,
+      getMaxRows: () => current().maxRows,
+      getLastRow: () => {
+        let last = current().values.length;
+        while (last && current().values[last - 1].every(cell => cell === '')) last -= 1;
+        return last;
+      },
+      getRange: (startRow, startCol, height, width) => ({ getValues: () => Array.from({ length: height }, (_, r) => Array.from({ length: width }, (_, c) => current().values[startRow - 1 + r]?.[startCol - 1 + c] ?? '')) }),
+    };
+  }
+  const workbook = { getSheetByName: title => { const sheet = data.sheets.find(item => item.title === title); return sheet ? sheetHandle(sheet.id) : null; }, getSheets: () => data.sheets.map(sheet => sheetHandle(sheet.id)) };
+  const blob = (bytes, mime = 'application/octet-stream', name = '') => {
+    const buffer = Buffer.from(bytes);
+    return { getDataAsString: () => buffer.toString('utf8'), getBytes: () => [...buffer].map(byte => byte > 127 ? byte - 256 : byte), getContentType: () => mime, buffer, name };
+  };
+  const context = vm.createContext({
+    console: { log() {}, error() {} },
+    PropertiesService: { getScriptProperties: () => ({ getProperties: () => ({ ...data.properties }) }) },
+    SpreadsheetApp: { openById: id => { data.openCount++; assert.equal(id, data.properties.SPREADSHEET_ID); return workbook; } },
+    ContentService: { MimeType: { JSON: 'application/json' }, createTextOutput: text => ({ text, setMimeType() { return this; } }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => { if (data.lockBusy || data.locked) return false; data.locked = true; return true; }, releaseLock: () => { data.locked = false; } }) },
+    Utilities: {
+      Charset: { UTF_8: 'utf8' }, DigestAlgorithm: { SHA_256: 'sha256' },
+      computeDigest: (_algorithm, value) => [...createHash('sha256').update(value, 'utf8').digest()],
+      computeHmacSha256Signature: (value, key) => [...createHmac('sha256', key).update(value, 'utf8').digest()],
+      base64EncodeWebSafe: bytes => Buffer.from(bytes).toString('base64url'),
+      base64DecodeWebSafe: value => [...Buffer.from(value, 'base64url')],
+      base64Encode: bytes => Buffer.from(bytes).toString('base64'),
+      newBlob: blob, getUuid: randomUUID,
+    },
+    Sheets: { Spreadsheets: { batchUpdate: ({ requests }, spreadsheetId) => {
+      assert.equal(spreadsheetId, data.properties.SPREADSHEET_ID);
+      data.batchCalls++;
+      data.requests = copy(requests);
+      const next = copy(data.sheets);
+      for (const request of requests) {
+        if (request.addSheet) {
+          const p = request.addSheet.properties;
+          if (next.some(sheet => sheet.id === p.sheetId || sheet.title === p.title)) throw new Error('Duplicate sheet');
+          next.push({ id: p.sheetId, title: p.title, maxRows: p.gridProperties.rowCount, columns: p.gridProperties.columnCount, values: [] });
+        } else if (request.appendDimension) {
+          const p = request.appendDimension;
+          const sheet = next.find(item => item.id === p.sheetId);
+          if (!sheet || p.dimension !== 'ROWS') throw new Error('Invalid append');
+          sheet.maxRows += p.length;
+        } else if (request.updateCells) {
+          const p = request.updateCells;
+          const sheet = next.find(item => item.id === p.start.sheetId);
+          if (!sheet || p.fields !== 'userEnteredValue') throw new Error('Invalid update');
+          for (let r = 0; r < p.rows.length; r++) {
+            const target = p.start.rowIndex + r;
+            if (target >= sheet.maxRows) throw new Error('Grid row exceeded');
+            while (sheet.values.length <= target) sheet.values.push(Array(sheet.columns).fill(''));
+            p.rows[r].values.forEach((cell, index) => {
+              if (p.start.columnIndex + index >= sheet.columns) throw new Error('Grid column exceeded');
+              const value = cell.userEnteredValue;
+              assert.ok(!Object.hasOwn(value, 'formulaValue'), 'All strings must remain literal values');
+              sheet.values[target][p.start.columnIndex + index] = Object.hasOwn(value, 'stringValue') ? value.stringValue : value.numberValue;
+            });
+          }
+        } else throw new Error('Unsupported fake request');
+      }
+      if (data.failNextBatch) { data.failNextBatch = false; throw new Error('Injected atomic rejection'); }
+      data.sheets = next;
+      return { replies: requests.map(() => ({})) };
+    } } },
+    DriveApp: {
+      Access: { ANYONE: 'anyone', ANYONE_WITH_LINK: 'link', PRIVATE: 'private' },
+      getFolderById: id => { assert.equal(id, data.properties.UPLOAD_FOLDER_ID); return { getSharingAccess: () => 'private' }; },
+      getFileById: id => {
+        data.driveReads++;
+        const file = data.files.find(item => item.id === id);
+        if (!file) throw new Error('No file');
+        return { isTrashed: () => false, getSize: () => file.bytes.length, getBlob: () => blob(file.bytes, file.mimeType, file.name) };
+      },
+    },
+    Drive: { Files: {
+      list: () => ({ files: data.files.map(file => ({ ...file, size: String(file.bytes.length) })) }),
+      create: (metadata, fileBlob) => {
+        data.fileCreates++;
+        const saved = { ...metadata, id: 'managed_file_' + data.fileCreates + '_1234567890', bytes: [...fileBlob.buffer] };
+        data.files.push(saved);
+        assert.equal(metadata.description.startsWith('nisarg-v2:'), true);
+        assert.equal(metadata.parents[0], data.properties.UPLOAD_FOLDER_ID);
+        assert.equal(metadata.permissions, undefined);
+        return { id: saved.id, name: saved.name, mimeType: saved.mimeType, size: String(saved.bytes.length) };
+      },
+    } },
+  });
+  vm.runInContext(generated + '\n' + source, context);
+  data.sheets[0].values = [Array.from(context.NISARG_MASTER_HEADERS), row()];
+  function signed(payload, { requestId = randomUUID(), issuedAt = Date.now(), decodedHexKey = false, signerActor = actor } = {}) {
+    const encoded = Buffer.from(JSON.stringify({ ...payload, actor: signerActor }), 'utf8').toString('base64url');
+    const key = decodedHexKey ? Buffer.from(data.properties.API_SECRET, 'hex') : data.properties.API_SECRET;
+    const signature = createHmac('sha256', key).update('2.' + requestId + '.' + issuedAt + '.' + encoded).digest('base64url');
+    return { postData: { contents: JSON.stringify({ protocol: 2, requestId, issuedAt, payload: encoded, signature }) } };
+  }
+  function call(payload, options) { return JSON.parse(context.doPost(signed(payload, options)).text); }
+  function read() { return call({ action: 'readState' }); }
+  function mutate(operation, payload, requestOptions = {}) {
+    const revision = requestOptions.revision || read().revision;
+    return call({ action: 'mutate', revision, operation, payload }, requestOptions);
+  }
+  return { data, context, signed, call, read, mutate, snapshot: () => copy(data.sheets) };
+}
+
+test('initialization captures undated opening balances exactly once', () => {
+  const input = initial();
+  const snapshot = Engine.initialize(input, now);
+  assert.equal(snapshot.plotDetails[0].openingReceivedCheque, 250.25);
+  assert.equal(snapshot.plotDetails[0].openingReceivedCash, 100.15);
+  assert.deepEqual(snapshot.transactions, []);
+  assert.deepEqual(input, initial());
+  assert.deepEqual(Engine.initialize(snapshot, '2027-01-01T00:00:00Z'), snapshot);
+});
+
+test('signed payments, corrections, voids and opening corrections preserve paise', () => {
+  let snapshot = change(initialized(), 'payment.save', payment());
+  assert.equal(snapshot.plots[0][10], 100.35);
+  assert.equal(snapshot.plots[0][11], 350.6);
+  assert.throws(() => change(snapshot, 'payment.save', payment({ amount: -0.1 })), /Reason/);
+  snapshot = change(snapshot, 'payment.save', payment({ amount: -0.1, reason: 'Correct entry' }));
+  assert.equal(snapshot.plots[0][10], 100.05);
+  snapshot = change(snapshot, 'payment.void', { id: 'payment-1', plotNo: 1, reason: 'Voided' });
+  assert.equal(snapshot.plots[0][10], 100.15);
+  assert.equal(snapshot.transactions[0].status, 'void');
+  assert.throws(() => change(snapshot, 'payment.save', payment({ reason: 'Reactivate' })), /cannot be reactivated/);
+  snapshot = change(snapshot, 'opening.adjust', { plotNo: 1, openingReceivedCheque: -0.2, openingReceivedCash: 0, reason: 'Historical correction' });
+  assert.equal(snapshot.plots[0][11], -0.2);
+  assert.equal(snapshot.plots[0][14], 1000.2);
+});
+
+test('secondary ledgers never enter primary receipts and retain configuration', () => {
+  let snapshot = initialized();
+  for (const ledger of ['resale', 'payoutPrimary', 'payoutSecondary']) snapshot = change(snapshot, 'payment.save', payment({ id: ledger, ledger, amount: 50 }));
+  snapshot = change(snapshot, 'ledger.configure', {
+    plotNo: 1, payoutSubLedger: { title: 'Example payout' },
+    resaleData: { buyer: 'Example buyer', total: 100, rate: 1, summaryNote: 'Example', jointAccountCheque: 25, dmbCash: 75 },
+    avinyaCrossAccount: { note: 'Example', rows: [{ id: 'cross-1', project: 'Example project', chqBal: 10, cashBal: 20, totalBal: 30, isTotal: false }] },
+  });
+  assert.equal(snapshot.plots[0][11], 350.4);
+  const state = Engine.canonicalState(snapshot, { revision: 'example', loadedAt: now, spreadsheetId: 'synthetic', environment: 'test', write: true, upload: false });
+  assert.equal(state.plots[0].resaleData.transactions.length, 1);
+  assert.equal(state.plots[0].payoutSubLedger.primaryEntries.length, 1);
+  assert.equal(state.plots[0].financials.paymentHistory.length, 0);
+});
+
+test('plot create/update/archive preserves receipts and legacy cells', () => {
+  const input = initialized();
+  input.plots[0][16] = 'Old payout text';
+  input.plots[0][17] = 'Old resale text';
+  let snapshot = change(input, 'plot.update', { plotNo: 1, client: { name: '=literal name', notes: '' }, financials: { finalValue: 1200, expectedCheque: 700, expectedCash: 500 } });
+  assert.equal(snapshot.plots[0][9], 250.25);
+  assert.equal(snapshot.plots[0][16], 'Old payout text');
+  assert.equal(snapshot.plots[0][17], 'Old resale text');
+  assert.equal(snapshot.plotDetails[0].status, 'Not recorded');
+  snapshot = change(snapshot, 'plot.create', { plotNo: 37, client: { name: '' }, status: 'Available' });
+  assert.equal(snapshot.plots.length, 2);
+  assert.equal(snapshot.plots[1][11], 0);
+  snapshot = change(snapshot, 'plot.archive', { plotNo: 1, archived: true, reason: 'Archive layout record' });
+  assert.equal(snapshot.plots.length, 2);
+  assert.equal(snapshot.plotDetails[0].archived, true);
+  assert.throws(() => change(snapshot, 'plot.update', { plotNo: 1, client: { city: 'Different city' } }), /Restore this archived plot/);
+  snapshot = change(snapshot, 'plot.archive', { plotNo: 1, archived: false, reason: 'Restore for correction' });
+  assert.throws(() => change(snapshot, 'plot.update', { plotNo: 1, financials: { finalValue: 1 } }), /must equal/);
+  assert.throws(() => change(snapshot, 'plot.update', { plotNo: 1, financials: { aggregateReceivedCash: 0 } }), /unsupported field/);
+});
+
+test('CRM and cash-flow CRUD remain separate from plot receipts', () => {
+  const enquiry = { id: 'enquiry-1', date: '2026-11-29', name: 'Example', phone: '', interestedPlot: '37', requirements: '', status: 'New', followUpDate: '', notes: '=literal note' };
+  let snapshot = change(initialized(), 'enquiry.save', enquiry);
+  snapshot = change(snapshot, 'enquiry.archive', { id: 'enquiry-1', archived: true, reason: 'Closed' });
+  assert.throws(() => change(snapshot, 'enquiry.save', { ...enquiry, notes: 'Changed' }), error => error.code === 'ARCHIVED_ENQUIRY');
+  snapshot = change(snapshot, 'enquiry.archive', { id: 'enquiry-1', archived: false, reason: 'Reopened' });
+  snapshot = change(snapshot, 'enquiry.save', { ...enquiry, notes: 'Changed after restoration' });
+  assert.equal(snapshot.enquiries[0].notes, 'Changed after restoration');
+  snapshot = change(snapshot, 'enquiry.archive', { id: 'enquiry-1', archived: true, reason: 'Closed again' });
+  snapshot = change(snapshot, 'expenditure.save', { id: 'expense-1', date: '2026-11-29', particulars: 'Example', group: 'Other', division: '', received: 0, expended: 0.25 });
+  assert.throws(() => change(snapshot, 'expenditure.save', { id: 'expense-1', date: '2026-11-29', particulars: 'Correction', group: 'Other', division: '', received: 0, expended: 0.5 }), /Reason/);
+  snapshot = change(snapshot, 'expenditure.void', { id: 'expense-1', reason: 'Duplicate' });
+  assert.equal(snapshot.enquiries[0].archived, true);
+  assert.equal(snapshot.expenditures[0].status, 'void');
+  assert.equal(snapshot.plots[0][11], 350.4);
+});
+
+test('metadata edits leave unrelated legacy financial cells unchanged', () => {
+  const input = initialized();
+  input.plots[0][11] = 999;
+  input.plots[0][12] = 888;
+  input.plots[0][13] = 777;
+  input.plots[0][14] = 666;
+  const output = change(input, 'plot.update', { plotNo: 1, client: { notes: 'Metadata change only' } });
+  assert.deepEqual(output.plots[0].slice(5, 19), input.plots[0].slice(5, 19));
+});
+
+test('several manually changed receipt totals can be reconciled one plot at a time', () => {
+  let snapshot = change(initialized(), 'plot.create', { plotNo: 37 });
+  snapshot = change(snapshot, 'plot.archive', { plotNo: 37, archived: true, reason: 'Archive' });
+  snapshot.plots[0][9] = 260.25;
+  snapshot.plots[1][10] = -5.15;
+  assert.deepEqual(Engine.discrepancies(snapshot), [1, 37]);
+  snapshot = change(snapshot, 'opening.adjust', { plotNo: 1, openingReceivedCheque: 260.25, openingReceivedCash: 100.15, reason: 'Reconcile reviewed receipt' });
+  assert.deepEqual(Engine.discrepancies(snapshot), [37]);
+  assert.equal(snapshot.plots[1][10], -5.15);
+  assert.throws(() => change(snapshot, 'payment.save', payment()), error => error.code === 'RECONCILIATION_REQUIRED');
+  snapshot = change(snapshot, 'plot.archive', { plotNo: 37, archived: false, reason: 'Restore for reconciliation' });
+  assert.deepEqual(Engine.discrepancies(snapshot), [37]);
+  snapshot = change(snapshot, 'opening.adjust', { plotNo: 37, openingReceivedCheque: 0, openingReceivedCash: -5.15, reason: 'Reconcile reviewed reversal' });
+  assert.deepEqual(Engine.discrepancies(snapshot), []);
+  snapshot = change(snapshot, 'payment.save', payment());
+  assert.equal(Engine.discrepancies(snapshot).length, 0);
+});
+
+test('strict validation rejects malformed dates, values, fields and file types', () => {
+  const snapshot = initialized();
+  for (const amount of [0, NaN, Infinity, 0.001, '1.00']) assert.throws(() => change(snapshot, 'payment.save', payment({ amount })));
+  assert.throws(() => change(snapshot, 'payment.save', payment({ date: '2026-02-30' })), /calendar/);
+  assert.throws(() => change(snapshot, 'payment.save', payment({ rogue: 'field' })), /unsupported field/);
+  assert.throws(() => Engine.validateFile({ name: 'fake.pdf', mimeType: 'application/pdf', base64: Buffer.from('not a PDF').toString('base64'), kind: 'document' }), /does not match/);
+  assert.throws(() => Engine.validateFile({ name: '../bad.pdf', mimeType: 'application/pdf', base64: Buffer.from('%PDF-1.4').toString('base64'), kind: 'document' }), /directory/);
+  assert.throws(() => change(snapshot, 'document.link', { id: 'doc-1', plotNo: 1, name: 'Example', url: 'javascript:alert(1)', kind: 'document' }), /HTTPS/);
+});
+
+test('GAS authenticates before opening the workbook; HMAC uses the string key', () => {
+  const app = harness();
+  assert.equal(JSON.parse(app.context.doGet().text).authenticationRequired, true);
+  assert.equal(app.data.openCount, 0);
+  assert.equal(JSON.parse(app.context.doPost({ postData: { contents: '{}' } }).text).ok, false);
+  assert.equal(app.call({ action: 'readState' }, { issuedAt: Date.now() - 400000 }).code, 'AUTH_REQUIRED');
+  assert.equal(app.call({ action: 'readState' }, { decodedHexKey: true }).code, 'AUTH_REQUIRED');
+  assert.equal(app.data.openCount, 0);
+  assert.equal(app.data.batchCalls, 0);
+});
+
+test('GAS setup is additive and idempotent; signed reads have no writes', () => {
+  const app = harness();
+  const original = app.snapshot();
+  app.context.setupBackend();
+  assert.equal(app.data.batchCalls, 1);
+  assert.deepEqual(app.snapshot().find(sheet => sheet.title === 'Plot Master'), original[0]);
+  assert.deepEqual(app.snapshot().find(sheet => sheet.title === 'Unrelated notes'), original[1]);
+  app.context.setupBackend();
+  assert.equal(app.data.batchCalls, 1);
+  const first = app.read();
+  const second = app.read();
+  assert.equal(first.ok, true);
+  assert.equal(first.revision, second.revision);
+  assert.equal(first.plots[0].financials.openingReceivedCash, 100.15);
+  assert.equal(first.plots[0].financials.paymentHistory.length, 0);
+  assert.equal(first.source.readOnly, false);
+  assert.equal(app.data.batchCalls, 1);
+});
+
+test('GAS commits financial values, receipt and audit atomically; exact replay is safe', () => {
+  const app = harness(); app.context.setupBackend();
+  const revision = app.read().revision;
+  const requestId = randomUUID();
+  const result = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(result.ok, true);
+  assert.equal(result.state.plots[0].financials.aggregateReceivedCash, 100.35);
+  const calls = app.data.batchCalls;
+  const replay = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replayed, true);
+  assert.equal(app.data.batchCalls, calls);
+  assert.equal(replay.state.plots[0].financials.paymentHistory.length, 1);
+  const afterDeployment = app.mutate('payment.save', payment(), {
+    revision, requestId, signerActor: { type: 'vercel-deployment', deployment: 'replacement-deployment.vercel.app' },
+  });
+  assert.equal(afterDeployment.replayed, true);
+  assert.equal(app.data.batchCalls, calls);
+  assert.equal(app.mutate('payment.save', payment({ amount: 1 }), { revision, requestId }).code, 'IDEMPOTENCY_CONFLICT');
+  assert.equal(app.mutate('payment.save', payment({ id: 'payment-2' }), { revision }).code, 'REVISION_CONFLICT');
+  assert.equal(app.data.batchCalls, calls);
+  assert.ok(app.data.sheets.find(sheet => sheet.title === 'App Operations').values.some(entry => entry[0] === requestId));
+});
+
+test('a rejected batch leaves all records unchanged and a retry applies exactly once', () => {
+  const app = harness(); app.context.setupBackend();
+  const revision = app.read().revision;
+  const requestId = randomUUID();
+  const before = app.snapshot();
+  app.data.failNextBatch = true;
+  const failed = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.saveStatus, 'unknown');
+  assert.deepEqual(app.snapshot(), before);
+  assert.equal(app.mutate('payment.save', payment(), { revision, requestId }).ok, true);
+  assert.equal(app.read().plots[0].financials.paymentHistory.length, 1);
+});
+
+test('only a verified absent receipt before batch invocation can report not_committed', () => {
+  const app = harness(); app.context.setupBackend();
+  const revision = app.read().revision;
+  const calls = app.data.batchCalls;
+  const invalidId = randomUUID();
+  const invalid = app.mutate('payment.save', payment({ amount: 0.001 }), { revision, requestId: invalidId });
+  assert.equal(invalid.code, 'INVALID_REQUEST');
+  assert.equal(invalid.saveStatus, 'not_committed');
+  assert.equal(invalid.requestId, invalidId);
+  assert.equal(invalid.schemaVersion, 2);
+  assert.equal(invalid.spreadsheetId, app.data.properties.SPREADSHEET_ID);
+  assert.equal(invalid.environment, 'test');
+  assert.equal(app.data.batchCalls, calls);
+
+  const requestId = randomUUID();
+  const originalState = app.context.state_;
+  app.context.state_ = function(loaded, config) {
+    if (app.data.batchCalls > calls) app.context.backendError_('INVALID_REQUEST', 'Injected postcommit canonical-state validation failure');
+    return originalState(loaded, config);
+  };
+  const failed = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(failed.code, 'INVALID_REQUEST');
+  assert.equal(failed.saveStatus, 'unknown');
+  assert.equal(failed.requestId, requestId);
+  assert.equal(app.data.batchCalls, calls + 1);
+  const operations = app.data.sheets.find(sheet => sheet.title === 'App Operations').values.slice(1).map(row => JSON.parse(row[1]));
+  assert.equal(operations.filter(record => record.kind === 'receipt' && record.id === requestId).length, 1);
+  assert.equal(app.data.sheets.find(sheet => sheet.title === 'Plot Master').values[1][10], 100.35);
+
+  const replayFailure = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(replayFailure.code, 'INVALID_REQUEST');
+  assert.equal(replayFailure.saveStatus, 'unknown');
+  assert.equal(app.data.batchCalls, calls + 1);
+  app.context.state_ = originalState;
+  app.data.properties.WRITES_ENABLED = 'false';
+  const replay = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.state.capabilities.write, false);
+  assert.equal(app.data.batchCalls, calls + 1);
+  const disabledId = randomUUID();
+  const disabled = app.mutate('payment.save', payment({ id: 'new-disabled-payment' }), { requestId: disabledId });
+  assert.equal(disabled.code, 'WRITES_DISABLED');
+  assert.equal(disabled.saveStatus, 'not_committed');
+  assert.equal(disabled.requestId, disabledId);
+});
+
+test('manual edits change revision and receipt drift requires explicit reconciliation', () => {
+  const app = harness(); app.context.setupBackend();
+  const revision = app.read().revision;
+  app.data.sheets.find(sheet => sheet.title === 'Plot Master').values[1][10] = 100.2;
+  assert.notEqual(app.read().revision, revision);
+  assert.equal(app.mutate('payment.save', payment(), { revision }).code, 'REVISION_CONFLICT');
+  const before = app.snapshot();
+  assert.equal(app.mutate('payment.save', payment()).code, 'RECONCILIATION_REQUIRED');
+  assert.deepEqual(app.snapshot(), before);
+  assert.equal(app.mutate('opening.adjust', { plotNo: 1, openingReceivedCheque: 250.25, openingReceivedCash: 100.2, reason: 'Reviewed external correction' }).ok, true);
+});
+
+test('failed validation and disabled writes cannot mutate cells or create files', () => {
+  const app = harness(); app.context.setupBackend();
+  const calls = app.data.batchCalls;
+  assert.equal(app.mutate('payment.save', payment({ amount: 0.001 })).code, 'INVALID_REQUEST');
+  app.data.properties.WRITES_ENABLED = 'false';
+  assert.equal(app.read().source.readOnly, true);
+  assert.equal(app.read().capabilities.write, false);
+  assert.equal(app.mutate('payment.save', payment()).code, 'WRITES_DISABLED');
+  assert.equal(app.data.batchCalls, calls);
+  assert.equal(app.data.fileCreates, 0);
+});
+
+test('private uploads reuse the file after a failed association and enforce active associations on download', () => {
+  const app = harness(); app.context.setupBackend();
+  const revision = app.read().revision;
+  const requestId = randomUUID();
+  const payload = { id: 'document-1', plotNo: 1, name: 'example.pdf', mimeType: 'application/pdf', base64: Buffer.from('%PDF-1.4\nExample').toString('base64'), kind: 'document' };
+  app.data.failNextBatch = true;
+  assert.equal(app.mutate('document.upload', payload, { revision, requestId }).ok, false);
+  assert.equal(app.data.fileCreates, 1);
+  assert.equal(app.read().plots[0].client.documents.length, 0);
+  assert.equal(app.mutate('document.upload', payload, { revision, requestId }).ok, true);
+  assert.equal(app.data.fileCreates, 1);
+  const downloaded = app.call({ action: 'readFile', documentId: 'document-1' });
+  assert.equal(downloaded.ok, true);
+  assert.equal(downloaded.base64, payload.base64);
+  assert.equal(downloaded.mimeType, 'application/pdf');
+  assert.equal(downloaded.spreadsheetId, app.data.properties.SPREADSHEET_ID);
+  assert.equal(downloaded.environment, 'test');
+  assert.equal(downloaded.size, Buffer.from(payload.base64, 'base64').length);
+  const documents = app.data.sheets.find(sheet => sheet.title === 'App Documents');
+  const savedMetadata = JSON.parse(documents.values[1][1]);
+  savedMetadata.mimeType = 'image/jpeg';
+  documents.values[1][1] = JSON.stringify(savedMetadata);
+  assert.equal(app.call({ action: 'readFile', documentId: 'document-1' }).mimeType, 'application/pdf');
+  assert.equal(app.call({ action: 'readFile', documentId: 'not-attached' }).code, 'NOT_FOUND');
+  assert.equal(app.mutate('document.unlink', { id: 'document-1', plotNo: 1, reason: 'Remove association only' }).ok, true);
+  assert.equal(app.call({ action: 'readFile', documentId: 'document-1' }).code, 'NOT_FOUND');
+  assert.equal(app.data.files.length, 1);
+});
+
+test('new map association archives only the prior association and never deletes files', () => {
+  const app = harness(); app.context.setupBackend();
+  assert.equal(app.mutate('document.link', { id: 'map-1', plotNo: 1, name: 'First map', url: 'https://example.com/map1.png', kind: 'map' }).ok, true);
+  assert.equal(app.mutate('document.link', { id: 'map-2', plotNo: 1, name: 'Second map', url: 'https://example.com/map2.png', kind: 'map' }).ok, true);
+  const plot = app.read().plots[0];
+  assert.equal(plot.plotMapUrl, 'https://example.com/map2.png');
+  assert.equal(plot.client.documents.length, 1);
+  assert.equal(app.call({ action: 'readFile', documentId: 'map-2' }).code, 'FILE_NOT_MANAGED');
+});
+
+test('sheet text is written literally rather than interpreted as formulas', () => {
+  const app = harness(); app.context.setupBackend();
+  const result = app.mutate('plot.update', { plotNo: 1, client: { notes: '=IMPORTXML("https://example.com","x")' } });
+  assert.equal(result.ok, true);
+  const request = app.data.requests.find(item => item.updateCells?.start.sheetId === 10 && item.updateCells.start.columnIndex === 19);
+  assert.equal(request.updateCells.rows[0].values[0].userEnteredValue.stringValue.startsWith('='), true);
+  assert.equal(request.updateCells.rows[0].values[0].userEnteredValue.formulaValue, undefined);
+});
+
+test('runtime source is generated from the same service-free rules tested by Node', async () => {
+  const original = await readFile(new URL('../backend/engine.js', import.meta.url), 'utf8');
+  assert.ok(generated.endsWith(original.replace('export const NisargEngine =', 'var NisargEngine =')));
+});
+
+test('void entries remain available for audit in every canonical ledger while totals exclude them', () => {
+  let snapshot = initialized();
+  for (const ledger of ['primary', 'resale', 'payoutPrimary', 'payoutSecondary']) {
+    snapshot = change(snapshot, 'payment.save', payment({ id: 'void-' + ledger, ledger, amount: 10 }));
+    snapshot = change(snapshot, 'payment.void', { id: 'void-' + ledger, plotNo: 1, reason: 'Audit fixture' });
+  }
+  const state = Engine.canonicalState(snapshot, { revision: 'example', loadedAt: now, spreadsheetId: 'synthetic', environment: 'test', write: true, upload: false });
+  const plot = state.plots[0];
+  assert.equal(plot.financials.paymentHistory[0].status, 'void');
+  assert.equal(plot.resaleData.transactions[0].status, 'void');
+  assert.equal(plot.payoutSubLedger.primaryEntries[0].status, 'void');
+  assert.equal(plot.payoutSubLedger.secondaryEntries[0].status, 'void');
+  assert.equal(plot.payoutSubLedger.totalAmount, 0);
+  assert.equal(plot.financials.aggregateReceivedCash, 100.15);
+});
+
+test('archived plots reject ordinary mutations until explicitly restored', () => {
+  let snapshot = change(initialized(), 'plot.archive', { plotNo: 1, archived: true, reason: 'Archive' });
+  for (const [operation, payload] of [
+    ['plot.update', { plotNo: 1, client: { notes: 'Change' } }],
+    ['payment.save', payment()],
+    ['opening.adjust', { plotNo: 1, openingReceivedCheque: 0, openingReceivedCash: 0, reason: 'Change' }],
+    ['ledger.configure', { plotNo: 1, payoutSubLedger: { title: 'Change' } }],
+    ['document.link', { id: 'doc-archived', plotNo: 1, name: 'Change', url: 'https://example.com/a.pdf', kind: 'document' }],
+  ]) {
+    assert.throws(() => change(snapshot, operation, payload), error => error.code === 'ARCHIVED_PLOT');
+  }
+  snapshot = change(snapshot, 'plot.archive', { plotNo: 1, archived: false, reason: 'Restore' });
+  assert.equal(change(snapshot, 'payment.save', payment()).transactions.length, 1);
+});
+
+test('valid IDs matching JavaScript prototype names cannot corrupt stored records', () => {
+  const app = harness(); app.context.setupBackend();
+  assert.equal(app.mutate('payment.save', payment({ id: 'constructor' })).ok, true);
+  assert.equal(app.read().plots[0].financials.paymentHistory[0].id, 'constructor');
+});

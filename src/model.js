@@ -65,7 +65,7 @@ export function compactMoney(value) {
 /** Primary receipts only. Present Sheet aggregates include the itemized history. */
 export function plotTotals(plot) {
   const financials = plot?.financials || {};
-  const payments = Array.isArray(financials.paymentHistory) ? financials.paymentHistory : [];
+  const payments = Array.isArray(financials.paymentHistory) ? financials.paymentHistory.filter(payment => payment.status !== 'void') : [];
   const value = money(financials.finalValue);
   const expectedCheque = money(financials.expectedCheque);
   const expectedCash = money(financials.expectedCash);

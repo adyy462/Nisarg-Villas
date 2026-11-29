@@ -46,6 +46,12 @@ check('own-present zero aggregates override stale itemized history', () => {
   assert.equal(plotTotals(plot).balance, 1);
 });
 
+check('voided payments remain auditable but cannot enter fallback receipt totals', () => {
+  const plot = { id: 'P1', plotNo: 1, client: { name: 'Example' }, financials: { finalValue: 100, expectedCheque: 100, expectedCash: 0, paymentHistory: [{ id: 'active', mode: 'Cheque', amount: 10.25, status: 'active' }, { id: 'void', mode: 'Cheque', amount: 90, status: 'void' }] } };
+  assert.equal(plotTotals(plot).received, 10.25);
+  assert.equal(portfolioTotals([plot]).payments.length, 2);
+});
+
 check('aggregate totals never double-count matching detailed payments', () => {
   const payments = [{ id: 'payment-a', mode: 'Cheque', amount: 250.25, date: '', reference: 'One; two | three::four' }, { id: 'payment-b', mode: 'Cash', amount: 100.15 }];
   const { plots } = normalizePlotRows([makeRow(1, { 18: JSON.stringify(payments) })]);
