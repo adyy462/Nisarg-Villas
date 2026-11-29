@@ -99,10 +99,17 @@ function trimRows_(values) {
   while (output.length > 1 && output[output.length - 1].every(function(cell) { return cell === ''; })) output.pop();
   return output;
 }
-function tableValues_(sheet, columns) {
-  var count = Math.max(1, sheet.getLastRow());
-  if (count > 100000) backendError_('LIMIT_REACHED', 'This table needs archiving or pagination before more records can be processed.');
-  return trimRows_(sheet.getRange(1, 1, count, columns).getValues());
+function tableValues_(range, columns) {
+  // Values API omits trailing empty rows/cells. Restore the fixed-width schema
+  // used by validation and revision fingerprints; never coerce numbers to text.
+  var values = range.values || [];
+  if (!Array.isArray(values)) backendError_('INVALID_STATE', 'The Sheets API returned invalid table values.');
+  if (values.length > 100000) backendError_('LIMIT_REACHED', 'This table needs archiving or pagination before more records can be processed.');
+  if (!values.length) values = [[]];
+  return trimRows_(values.map(function(row) {
+    if (!Array.isArray(row) || row.length > columns) backendError_('INVALID_STATE', 'The Sheets API returned an invalid table width.');
+    return Array.from({ length: columns }, function(_, column) { return row[column] === undefined || row[column] === null ? '' : row[column]; });
+  }));
 }
 function headers_(values, expected, title) {
   if (!values.length || expected.some(function(header, index) { return values[0][index] !== header; })) backendError_('SCHEMA_MISMATCH', 'Unexpected headers in ' + title + '. Existing cells were not changed.');
@@ -126,21 +133,43 @@ function records_(values, title) {
   return output;
 }
 function load_(config, allowMissing) {
-  var ss = SpreadsheetApp.openById(config.spreadsheetId);
+  // Use the same API for reads and atomic writes. SpreadsheetApp's cached
+  // metadata/values can remain stale after an advanced-service batchUpdate.
+  var metadata = Sheets.Spreadsheets.get(config.spreadsheetId, {
+    fields: 'spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))'
+  });
+  if (metadata.spreadsheetId !== config.spreadsheetId || !Array.isArray(metadata.sheets)) backendError_('INVALID_STATE', 'The Sheets API returned unexpected workbook metadata.');
+  var sheets = metadata.sheets.map(function(sheet) { return sheet.properties; });
   var tables = {};
+  var existingKeys = [];
   Object.keys(NISARG_TABLES).forEach(function(key) {
     var title = NISARG_TABLES[key];
-    var sheet = ss.getSheetByName(title);
+    var sheet = sheets.find(function(item) { return item.title === title; });
     var expected = key === 'plots' ? NISARG_MASTER_HEADERS : ['ID', 'JSON'];
     if (!sheet && (!allowMissing || key === 'plots')) backendError_('SETUP_REQUIRED', 'Missing ' + title + '. Run setupBackend from the editor.');
-    var values = sheet ? tableValues_(sheet, expected.length) : [expected.slice()];
-    headers_(values, expected, title);
-    tables[key] = { title: title, sheet: sheet, sheetId: sheet ? sheet.getSheetId() : null, values: values, maxRows: sheet ? sheet.getMaxRows() : 1000 };
+    if (sheet && (!sheet.gridProperties || sheet.gridProperties.columnCount < expected.length || !Number.isSafeInteger(sheet.gridProperties.rowCount) || sheet.gridProperties.rowCount < 1)) backendError_('SCHEMA_MISMATCH', 'Unexpected grid dimensions in ' + title + '.');
+    // Bound the request before allocating values. Reject oversized allocated
+    // grids rather than silently truncating data that may exist below the limit.
+    if (sheet && sheet.gridProperties.rowCount > 100000) backendError_('LIMIT_REACHED', title + ' exceeds the supported 100,000 allocated rows. Review its grid size or paginate before processing.');
+    tables[key] = { title: title, sheet: sheet || null, sheetId: sheet ? sheet.sheetId : null, values: [expected.slice()], maxRows: sheet ? sheet.gridProperties.rowCount : 1000 };
+    if (sheet) existingKeys.push(key);
+  });
+  var result = Sheets.Spreadsheets.Values.batchGet(config.spreadsheetId, {
+    ranges: existingKeys.map(function(key) { return "'" + tables[key].title.replace(/'/g, "''") + "'!A1:" + (key === 'plots' ? 'T' : 'B') + tables[key].maxRows; }),
+    majorDimension: 'ROWS', valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'SERIAL_NUMBER'
+  });
+  if (result.spreadsheetId !== config.spreadsheetId || !Array.isArray(result.valueRanges) || result.valueRanges.length !== existingKeys.length) backendError_('INVALID_STATE', 'The Sheets API returned an incomplete workbook read.');
+  existingKeys.forEach(function(key, index) {
+    var expected = key === 'plots' ? NISARG_MASTER_HEADERS : ['ID', 'JSON'];
+    var range = result.valueRanges[index];
+    if (!range || range.majorDimension !== 'ROWS') backendError_('INVALID_STATE', 'The Sheets API returned an unexpected table orientation.');
+    tables[key].values = tableValues_(range, expected.length);
+    headers_(tables[key].values, expected, tables[key].title);
   });
   var snapshot = { plots: tables.plots.values.slice(1).filter(function(row) { return row.some(function(cell) { return cell !== ''; }); }).map(function(row) { return row.slice(); }) };
   NisargEngine.TABLE_KEYS.forEach(function(key) { snapshot[key] = records_(tables[key].values, tables[key].title); });
   var operations = records_(tables.operations.values, tables.operations.title);
-  return { ss: ss, tables: tables, snapshot: snapshot, operations: operations, revision: revision_(tables) };
+  return { sheetIds: sheets.map(function(sheet) { return sheet.sheetId; }), tables: tables, snapshot: snapshot, operations: operations, revision: revision_(tables) };
 }
 function state_(loaded, config) {
   return NisargEngine.canonicalState(loaded.snapshot, {
@@ -163,7 +192,7 @@ function setCells_(requests, sheetId, rowIndex, columnIndex, values) {
 function plan_(loaded, next, allowCreate) {
   var requests = [];
   var tables = {};
-  var usedIds = loaded.ss.getSheets().map(function(sheet) { return sheet.getSheetId(); });
+  var usedIds = loaded.sheetIds.slice();
   Object.keys(NISARG_TABLES).forEach(function(key) {
     var original = loaded.tables[key];
     var table = { title: original.title, sheetId: original.sheetId, maxRows: original.maxRows, values: original.values.map(function(row) { return row.slice(); }) };
@@ -177,8 +206,9 @@ function plan_(loaded, next, allowCreate) {
     tables[key] = table;
   });
   function capacity(table, rowIndex) {
+    if (rowIndex >= 100000) backendError_('LIMIT_REACHED', table.title + ' has no supported rows remaining for this operation and its audit. Archive or paginate before saving.');
     if (rowIndex < table.maxRows) return;
-    var additional = Math.max(1000, rowIndex - table.maxRows + 1);
+    var additional = Math.min(100000 - table.maxRows, Math.max(1000, rowIndex - table.maxRows + 1));
     requests.push({ appendDimension: { sheetId: table.sheetId, dimension: 'ROWS', length: additional } });
     table.maxRows += additional;
   }
@@ -241,7 +271,12 @@ function commit_(config, loaded, next, operation, beforeBatch) {
   // the atomic Sheet write did not commit. The caller must retain its request ID.
   if (beforeBatch) beforeBatch();
   Sheets.Spreadsheets.batchUpdate({ requests: plan.requests }, config.spreadsheetId);
-  return state_(load_(config, false), config);
+  var persisted = load_(config, false);
+  var receipt = persisted.operations.find(function(record) { return record.id === operation.id; });
+  if (!receipt || receipt.kind !== 'receipt' || receipt.payloadHash !== operation.hash || receipt.afterRevision !== plan.nextRevision || persisted.revision !== plan.nextRevision) {
+    backendError_('COMMIT_NOT_VERIFIED', 'The save was submitted but its latest Sheet state could not be verified. Retry the same request to check its durable receipt.');
+  }
+  return state_(persisted, config);
 }
 function upload_(config, auth) {
   if (!/^[A-Za-z0-9_-]{10,200}$/.test(config.folderId)) backendError_('UPLOAD_NOT_CONFIGURED', 'A private upload folder must be configured.');

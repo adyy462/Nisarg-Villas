@@ -20,12 +20,17 @@ function harness() {
   const data = {
     sheets: [{ id: 10, title: 'Plot Master', maxRows: 1000, columns: 20, values: [] }, { id: 11, title: 'Unrelated notes', maxRows: 1000, columns: 2, values: [['Keep', 'untouched']] }],
     properties: { SPREADSHEET_ID: 'synthetic_spreadsheet_1234567890', API_SECRET: '0123456789abcdef'.repeat(4), UPLOAD_FOLDER_ID: 'private_folder_1234567890', APP_ENVIRONMENT: 'test', WRITES_ENABLED: 'true' },
-    openCount: 0, batchCalls: 0, failNextBatch: false, lockBusy: false, locked: false,
+    openCount: 0, spreadsheetAppReads: 0, apiMetadataReads: 0, apiValueReads: 0,
+    batchCalls: 0, failNextBatch: false, failReadAfterNextBatch: false, failNextApiRead: false,
+    staleSpreadsheetApp: false, staleApiAfterNextBatch: false, apiReadSnapshot: null,
+    lockBusy: false, locked: false,
     files: [], fileCreates: 0, driveReads: 0, requests: [],
   };
   const copy = value => JSON.parse(JSON.stringify(value));
+  let spreadsheetAppSnapshot = null;
+  const builtInSheets = () => data.staleSpreadsheetApp ? (spreadsheetAppSnapshot ||= copy(data.sheets)) : data.sheets;
   function sheetHandle(sheetId) {
-    const current = () => data.sheets.find(sheet => sheet.id === sheetId);
+    const current = () => builtInSheets().find(sheet => sheet.id === sheetId);
     return {
       getSheetId: () => sheetId,
       getMaxRows: () => current().maxRows,
@@ -37,7 +42,7 @@ function harness() {
       getRange: (startRow, startCol, height, width) => ({ getValues: () => Array.from({ length: height }, (_, r) => Array.from({ length: width }, (_, c) => current().values[startRow - 1 + r]?.[startCol - 1 + c] ?? '')) }),
     };
   }
-  const workbook = { getSheetByName: title => { const sheet = data.sheets.find(item => item.title === title); return sheet ? sheetHandle(sheet.id) : null; }, getSheets: () => data.sheets.map(sheet => sheetHandle(sheet.id)) };
+  const workbook = { getSheetByName: title => { const sheet = builtInSheets().find(item => item.title === title); return sheet ? sheetHandle(sheet.id) : null; }, getSheets: () => builtInSheets().map(sheet => sheetHandle(sheet.id)) };
   const blob = (bytes, mime = 'application/octet-stream', name = '') => {
     const buffer = Buffer.from(bytes);
     return { getDataAsString: () => buffer.toString('utf8'), getBytes: () => [...buffer].map(byte => byte > 127 ? byte - 256 : byte), getContentType: () => mime, buffer, name };
@@ -45,7 +50,7 @@ function harness() {
   const context = vm.createContext({
     console: { log() {}, error() {} },
     PropertiesService: { getScriptProperties: () => ({ getProperties: () => ({ ...data.properties }) }) },
-    SpreadsheetApp: { openById: id => { data.openCount++; assert.equal(id, data.properties.SPREADSHEET_ID); return workbook; } },
+    SpreadsheetApp: { openById: id => { data.openCount++; data.spreadsheetAppReads++; assert.equal(id, data.properties.SPREADSHEET_ID); return workbook; } },
     ContentService: { MimeType: { JSON: 'application/json' }, createTextOutput: text => ({ text, setMimeType() { return this; } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => { if (data.lockBusy || data.locked) return false; data.locked = true; return true; }, releaseLock: () => { data.locked = false; } }) },
     Utilities: {
@@ -57,7 +62,43 @@ function harness() {
       base64Encode: bytes => Buffer.from(bytes).toString('base64'),
       newBlob: blob, getUuid: randomUUID,
     },
-    Sheets: { Spreadsheets: { batchUpdate: ({ requests }, spreadsheetId) => {
+    Sheets: { Spreadsheets: {
+      get: (spreadsheetId, options) => {
+        assert.equal(spreadsheetId, data.properties.SPREADSHEET_ID);
+        data.openCount++; data.apiMetadataReads++;
+        if (data.failNextApiRead) { data.failNextApiRead = false; throw new Error('Injected API read failure'); }
+        assert.equal(typeof options.fields, 'string');
+        const source = data.apiReadSnapshot || data.sheets;
+        return { spreadsheetId, sheets: source.map(sheet => ({ properties: { sheetId: sheet.id, title: sheet.title, gridProperties: { rowCount: sheet.maxRows, columnCount: sheet.columns } } })) };
+      },
+      Values: { batchGet: (spreadsheetId, options) => {
+        assert.equal(spreadsheetId, data.properties.SPREADSHEET_ID);
+        data.apiValueReads++;
+        assert.equal(options.majorDimension, 'ROWS');
+        assert.equal(options.valueRenderOption, 'UNFORMATTED_VALUE');
+        assert.equal(options.dateTimeRenderOption, 'SERIAL_NUMBER');
+        const source = data.apiReadSnapshot || data.sheets;
+        const valueRanges = Array.from(options.ranges, range => {
+          const match = /^'((?:[^']|'')+)'!A1:([A-Z]+)([1-9]\d*)$/.exec(range);
+          assert.ok(match, 'Expected an explicit quoted business-table range');
+          const title = match[1].replaceAll("''", "'");
+          const width = [...match[2]].reduce((total, letter) => total * 26 + letter.charCodeAt(0) - 64, 0);
+          const sheet = source.find(sheet => sheet.title === title);
+          if (!sheet) throw new Error('Unknown API sheet');
+          const lastRow = Number(match[3]);
+          assert.ok(lastRow <= sheet.maxRows && lastRow <= 100000, 'The data read must be explicitly bounded by the validated grid');
+          const values = sheet.values.slice(0, lastRow).map(row => {
+            const cells = row.slice(0, width);
+            while (cells.length && cells.at(-1) === '') cells.pop();
+            return cells;
+          });
+          while (values.length && values.at(-1).length === 0) values.pop();
+          return { range, majorDimension: 'ROWS', ...(values.length ? { values } : {}) };
+        });
+        data.apiReadSnapshot = null;
+        return { spreadsheetId, valueRanges };
+      } },
+      batchUpdate: ({ requests }, spreadsheetId) => {
       assert.equal(spreadsheetId, data.properties.SPREADSHEET_ID);
       data.batchCalls++;
       data.requests = copy(requests);
@@ -90,7 +131,9 @@ function harness() {
         } else throw new Error('Unsupported fake request');
       }
       if (data.failNextBatch) { data.failNextBatch = false; throw new Error('Injected atomic rejection'); }
+      if (data.staleApiAfterNextBatch) { data.staleApiAfterNextBatch = false; data.apiReadSnapshot = copy(data.sheets); }
       data.sheets = next;
+      if (data.failReadAfterNextBatch) { data.failReadAfterNextBatch = false; data.failNextApiRead = true; }
       return { replies: requests.map(() => ({})) };
     } } },
     DriveApp: {
@@ -258,6 +301,8 @@ test('GAS authenticates before opening the workbook; HMAC uses the string key', 
   assert.equal(app.call({ action: 'readState' }, { issuedAt: Date.now() - 400000 }).code, 'AUTH_REQUIRED');
   assert.equal(app.call({ action: 'readState' }, { decodedHexKey: true }).code, 'AUTH_REQUIRED');
   assert.equal(app.data.openCount, 0);
+  assert.equal(app.data.apiMetadataReads, 0);
+  assert.equal(app.data.apiValueReads, 0);
   assert.equal(app.data.batchCalls, 0);
 });
 
@@ -278,6 +323,145 @@ test('GAS setup is additive and idempotent; signed reads have no writes', () => 
   assert.equal(first.plots[0].financials.paymentHistory.length, 0);
   assert.equal(first.source.readOnly, false);
   assert.equal(app.data.batchCalls, 1);
+});
+
+test('successful API writes remain visible while SpreadsheetApp metadata and values stay stale', () => {
+  const app = harness();
+  app.data.staleSpreadsheetApp = true;
+  const cached = app.context.SpreadsheetApp.openById(app.data.properties.SPREADSHEET_ID);
+  assert.equal(cached.getSheetByName('App Plot Details'), null);
+  const original = app.snapshot();
+  const setup = app.context.setupBackend();
+  assert.equal(setup.ok, true);
+  assert.equal(app.data.batchCalls, 1);
+  assert.equal(cached.getSheetByName('App Plot Details'), null, 'The built-in service deliberately still sees the pre-write workbook');
+  assert.ok(app.snapshot().some(sheet => sheet.title === 'App Plot Details'));
+  assert.deepEqual(app.snapshot().find(sheet => sheet.title === 'Plot Master'), original[0]);
+  assert.deepEqual(app.snapshot().find(sheet => sheet.title === 'Unrelated notes'), original[1]);
+  const revision = app.read().revision;
+  const requestId = randomUUID();
+  const result = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(result.ok, true);
+  assert.equal(result.state.plots[0].financials.aggregateReceivedCash, 100.35);
+  assert.equal(cached.getSheetByName('Plot Master').getRange(2, 11, 1, 1).getValues()[0][0], 100.15, 'The built-in cell read is still stale after the successful payment');
+  assert.equal(app.data.sheets.find(sheet => sheet.title === 'Plot Master').values[1][10], 100.35);
+  const batches = app.data.batchCalls;
+  assert.equal(app.mutate('payment.save', payment(), { revision, requestId }).replayed, true);
+  app.context.setupBackend();
+  assert.equal(app.data.batchCalls, batches, 'Neither replay nor repeated setup duplicates an already committed change');
+  assert.equal(app.read().plots[0].financials.openingReceivedCash, 100.15);
+  assert.equal(app.data.spreadsheetAppReads, 1, 'Only the test itself consulted the deliberately stale built-in service');
+});
+
+test('oversized business grids are rejected before value allocation without truncating or writing', () => {
+  const app = harness();
+  app.data.sheets[0].maxRows = 100001;
+  const before = app.snapshot();
+  assert.throws(() => app.context.setupBackend(), error => error.code === 'LIMIT_REACHED');
+  assert.equal(app.data.apiValueReads, 0);
+  assert.equal(app.data.batchCalls, 0);
+  assert.deepEqual(app.snapshot(), before);
+  app.data.sheets[0].maxRows = 1000;
+  app.data.sheets[1].maxRows = 200000;
+  const unrelated = app.snapshot()[1];
+  assert.equal(app.context.setupBackend().ok, true);
+  assert.deepEqual(app.snapshot().find(sheet => sheet.title === 'Unrelated notes'), unrelated, 'Oversized unrelated tabs are not read or changed');
+});
+
+test('capacity growth stays within the read limit and insufficient receipt/audit space rejects the entire save', () => {
+  const app = harness(); app.context.setupBackend();
+  const initialRevision = app.read().revision;
+  let operations = app.data.sheets.find(sheet => sheet.title === 'App Operations');
+  const fillTo = count => {
+    while (operations.values.length < count) {
+      const id = 'capacity_' + operations.values.length;
+      operations.values.push([id, JSON.stringify({ id, kind: 'audit-part' })]);
+    }
+  };
+  operations.maxRows = 99500;
+  fillTo(99500);
+  const result = app.mutate('payment.save', payment(), { revision: initialRevision });
+  assert.equal(result.ok, true);
+  operations = app.data.sheets.find(sheet => sheet.title === 'App Operations');
+  assert.equal(operations.maxRows, 100000);
+  const growth = app.data.requests.filter(request => request.appendDimension?.sheetId === operations.id);
+  assert.equal(growth.length, 1);
+  assert.equal(growth[0].appendDimension.length, 500, 'Growth is capped at the remaining supported rows rather than blindly adding 1000');
+  fillTo(99999); // One row remains: enough for a receipt, not its audit part.
+  const before = createHash('sha256').update(JSON.stringify(app.data.sheets)).digest('hex');
+  const calls = app.data.batchCalls;
+  const rejected = app.mutate('payment.save', payment({ id: 'over-capacity-payment' }), { revision: result.revision });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, 'LIMIT_REACHED');
+  assert.equal(rejected.saveStatus, 'not_committed');
+  assert.equal(app.data.batchCalls, calls, 'No batch may start if its audit cannot fit');
+  assert.equal(createHash('sha256').update(JSON.stringify(app.data.sheets)).digest('hex'), before);
+  assert.equal(app.data.sheets.find(sheet => sheet.title === 'Plot Master').values[1][10], 100.35);
+  assert.equal(app.data.sheets.find(sheet => sheet.title === 'App Transactions').values.length, 2);
+});
+
+test('sparse API rows preserve numeric zero, negative paise and fixed-width blank cells', () => {
+  const app = harness();
+  const recorded = app.data.sheets[0].values[1];
+  recorded[2] = '';
+  recorded[9] = 0; recorded[10] = -0.25; recorded[11] = -0.25;
+  recorded[12] = 600; recorded[13] = 400.25; recorded[14] = 1000.25;
+  const sparse = app.context.load_(app.context.config_(), true);
+  assert.deepEqual(Array.from(sparse.snapshot.plots[0]), recorded);
+  assert.equal(sparse.snapshot.plots[0].length, 20);
+  assert.equal(sparse.snapshot.plots[0][9], 0);
+  assert.equal(sparse.snapshot.plots[0][10], -0.25);
+  assert.equal(sparse.snapshot.plots[0][2], '');
+  assert.deepEqual(Array.from(sparse.snapshot.plots[0].slice(15)), ['', '', '', '', '']);
+  const originalRead = app.context.Sheets.Spreadsheets.Values.batchGet;
+  app.context.Sheets.Spreadsheets.Values.batchGet = function(spreadsheetId, options) {
+    const result = originalRead(spreadsheetId, options);
+    result.valueRanges.forEach(range => {
+      const width = range.range.includes('!A1:T') ? 20 : 2;
+      range.values = (range.values || []).map(row => Array.from({ length: width }, (_, index) => row[index] ?? ''));
+    });
+    return result;
+  };
+  const padded = app.context.load_(app.context.config_(), true);
+  assert.equal(padded.revision, sparse.revision, 'API omission of trailing blanks must not change the business revision');
+});
+
+test('an API read failure after commit keeps the save unknown and exact retry acknowledges its receipt', () => {
+  const app = harness(); app.context.setupBackend();
+  const revision = app.read().revision;
+  const requestId = randomUUID();
+  const before = app.data.batchCalls;
+  app.data.failReadAfterNextBatch = true;
+  const result = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(result.ok, false);
+  assert.equal(result.saveStatus, 'unknown');
+  assert.equal(result.requestId, requestId);
+  assert.equal(app.data.batchCalls, before + 1);
+  assert.equal(app.data.sheets.find(sheet => sheet.title === 'Plot Master').values[1][10], 100.35);
+  const receipts = app.data.sheets.find(sheet => sheet.title === 'App Operations').values.slice(1).map(row => JSON.parse(row[1]));
+  assert.equal(receipts.filter(record => record.kind === 'receipt' && record.id === requestId).length, 1);
+  const replay = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.state.plots[0].financials.paymentHistory.length, 1);
+  assert.equal(app.data.batchCalls, before + 1);
+});
+
+test('a stale post-write API snapshot cannot produce a false successful acknowledgement', () => {
+  const app = harness(); app.context.setupBackend();
+  const revision = app.read().revision;
+  const requestId = randomUUID();
+  const before = app.data.batchCalls;
+  app.data.staleApiAfterNextBatch = true;
+  const result = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'COMMIT_NOT_VERIFIED');
+  assert.equal(result.saveStatus, 'unknown');
+  assert.equal(app.data.sheets.find(sheet => sheet.title === 'Plot Master').values[1][10], 100.35);
+  const replay = app.mutate('payment.save', payment(), { revision, requestId });
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.state.plots[0].financials.aggregateReceivedCash, 100.35);
+  assert.equal(app.data.batchCalls, before + 1);
 });
 
 test('GAS commits financial values, receipt and audit atomically; exact replay is safe', () => {
