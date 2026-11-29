@@ -184,7 +184,7 @@ export default function App() {
       </>}
       <footer className="page-footer"><span>Source: Google Sheets · {snapshot?.source?.sheetName || 'Plot Master'}</span><span>{snapshot ? `Last successful read: ${readTime(snapshot.loadedAt)}` : 'Awaiting connection'}</span></footer>
     </main></div>
-    {detail && <PlotWorkspace key={detail.id} plot={detail} mutate={save} saving={saving} capabilities={snapshot.capabilities} revision={snapshot.revision} onClose={() => setDetailId(null)} />}
+    {detail && <PlotWorkspace key={detail.id} plot={detail} source={snapshot.source} mutate={save} saving={saving} capabilities={snapshot.capabilities} revision={snapshot.revision} onClose={() => setDetailId(null)} />}
     {createOpen && <CreatePlot existingPlotNumbers={allPlots.map(plot => plot.plotNo)} mutate={save} saving={saving} onClose={() => setCreateOpen(false)} onCreated={(result, plotNo) => { setCreateOpen(false); setActiveTab('plots'); const created = result?.plots?.find(plot => plot.plotNo === plotNo); if (created) setDetailId(created.id); }} />}
     {connectionOpen && <ConnectionDialog onClose={() => setConnectionOpen(false)} snapshot={snapshot} loading={loading} error={error} onRefresh={refreshData} onExport={exportLedger} />}
     {toast && <div className="workspace-saved" role="status"><Check size={18} /><span>{toast}</span><button className="icon-button" type="button" aria-label="Dismiss notification" onClick={() => setToast('')}><X size={16} /></button></div>}

@@ -1,5 +1,10 @@
 # Apps Script backend v2
 
+For the internal edition without a separate host, also install generated
+`Index.html` and follow [the internal Google app guide](../docs/internal-google-app.md).
+Use an owner-only deployment and the additional `INTERNAL_APP_ENABLED` and
+`INTERNAL_OWNER_EMAIL` properties; no browser signing key is needed.
+
 Deploy Code.gs, generated Engine.gs, and appsscript.json together. The shared
 rules live in backend/engine.js. Regenerate and test them with:
 

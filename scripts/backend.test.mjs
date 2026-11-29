@@ -25,6 +25,7 @@ function harness() {
     staleSpreadsheetApp: false, staleApiAfterNextBatch: false, apiReadSnapshot: null,
     lockBusy: false, locked: false,
     files: [], fileCreates: 0, driveReads: 0, driveOperations: 0, requests: [],
+    activeEmail: '', effectiveEmail: '', htmlRenders: 0,
   };
   const copy = value => JSON.parse(JSON.stringify(value));
   let spreadsheetAppSnapshot = null;
@@ -50,6 +51,11 @@ function harness() {
   const context = vm.createContext({
     console: { log() {}, error() {} },
     PropertiesService: { getScriptProperties: () => ({ getProperties: () => ({ ...data.properties }) }) },
+    Session: { getActiveUser: () => ({ getEmail: () => data.activeEmail }), getEffectiveUser: () => ({ getEmail: () => data.effectiveEmail }) },
+    HtmlService: { createHtmlOutputFromFile: name => {
+      data.htmlRenders++;
+      return { fileName: name, title: '', metaTags: {}, setTitle(value) { this.title = value; return this; }, addMetaTag(key, value) { this.metaTags[key] = value; return this; } };
+    } },
     SpreadsheetApp: { openById: id => { data.openCount++; data.spreadsheetAppReads++; assert.equal(id, data.properties.SPREADSHEET_ID); return workbook; } },
     ContentService: { MimeType: { JSON: 'application/json' }, createTextOutput: text => ({ text, setMimeType() { return this; } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => { if (data.lockBusy || data.locked) return false; data.locked = true; return true; }, releaseLock: () => { data.locked = false; } }) },
@@ -177,7 +183,14 @@ function harness() {
     const revision = requestOptions.revision || read().revision;
     return call({ action: 'mutate', revision, operation, payload }, requestOptions);
   }
-  return { data, context, signed, call, read, mutate, snapshot: () => copy(data.sheets) };
+  function enableInternal() {
+    data.properties.INTERNAL_APP_ENABLED = 'true';
+    data.properties.INTERNAL_OWNER_EMAIL = 'owner@example.test';
+    data.activeEmail = 'owner@example.test'; data.effectiveEmail = 'owner@example.test';
+  }
+  const target = () => ({ spreadsheetId: data.properties.SPREADSHEET_ID, environment: data.properties.APP_ENVIRONMENT });
+  const rpc = input => copy(context.nisargInternalRequest(input));
+  return { data, context, signed, call, read, mutate, rpc, enableInternal, target, snapshot: () => copy(data.sheets) };
 }
 
 test('initialization captures undated opening balances exactly once', () => {
@@ -369,6 +382,201 @@ test('the destination is covered by the signature and cannot be rewritten in tra
   assert.equal(app.data.apiValueReads, 0);
   assert.equal(app.data.batchCalls, 0);
   assert.equal(app.data.driveOperations, 0);
+});
+
+test('only the verified owner can render the enabled internal UI; default GET remains health-only', () => {
+  const app = harness();
+  assert.equal(JSON.parse(app.context.doGet({ parameter: {} }).text).authenticationRequired, true);
+  assert.throws(() => app.context.doGet({ parameter: { app: '1' } }), error => error.code === 'INTERNAL_APP_DISABLED');
+  assert.equal(app.rpc({ action: 'readState' }).code, 'INTERNAL_APP_DISABLED');
+  assert.equal(app.data.htmlRenders, 0);
+  app.enableInternal();
+  const html = app.context.doGet({ parameter: { app: '1' } });
+  assert.equal(html.fileName, 'Index');
+  assert.equal(html.title, 'Nisarg Villas');
+  assert.equal(html.metaTags.viewport, 'width=device-width, initial-scale=1');
+  assert.equal(app.data.htmlRenders, 1);
+  assert.equal(JSON.parse(app.context.doGet().text).authenticationRequired, true);
+  assert.equal(app.data.apiMetadataReads, 0);
+  assert.equal(app.data.apiValueReads, 0);
+  assert.equal(app.data.batchCalls, 0);
+  assert.equal(app.data.driveOperations, 0);
+});
+
+test('blank or different active/effective identities cannot use RPC, render HTML or bypass setup/health guards', () => {
+  for (const [active, effective] of [
+    ['', 'owner@example.test'], ['owner@example.test', ''], ['', ''],
+    ['other@example.test', 'owner@example.test'], ['owner@example.test', 'other@example.test'], ['other@example.test', 'other@example.test'],
+  ]) {
+    const app = harness(); app.enableInternal();
+    app.data.activeEmail = active; app.data.effectiveEmail = effective;
+    const before = app.snapshot();
+    for (const input of [
+      { action: 'readState' },
+      { action: 'readFile', documentId: 'example-document', target: app.target() },
+      { action: 'mutate', requestId: randomUUID(), revision: 'a'.repeat(64), operation: 'payment.save', payload: payment(), target: app.target() },
+    ]) {
+      const result = app.rpc(input);
+      assert.equal(result.code, 'AUTH_REQUIRED');
+      assert.equal(result.saveStatus, undefined);
+    }
+    assert.throws(() => app.context.doGet({ parameter: { app: '1' } }), error => error.code === 'AUTH_REQUIRED');
+    assert.throws(() => app.context.setupBackend(), error => error.code === 'AUTH_REQUIRED');
+    assert.throws(() => app.context.backendHealth(), error => error.code === 'AUTH_REQUIRED');
+    app.data.properties.INTERNAL_APP_ENABLED = 'false';
+    assert.throws(() => app.context.setupBackend(), error => error.code === 'AUTH_REQUIRED', 'A previously served page cannot bypass editor guards after the UI is disabled');
+    for (const counter of ['openCount', 'apiMetadataReads', 'apiValueReads', 'batchCalls', 'driveOperations', 'htmlRenders']) assert.equal(app.data[counter], 0);
+    assert.deepEqual(app.snapshot(), before);
+  }
+  const unconfigured = harness(); unconfigured.enableInternal();
+  delete unconfigured.data.properties.INTERNAL_OWNER_EMAIL;
+  assert.equal(unconfigured.rpc({ action: 'readState' }).code, 'NOT_CONFIGURED');
+  assert.throws(() => unconfigured.context.setupBackend(), error => error.code === 'NOT_CONFIGURED');
+  assert.equal(unconfigured.data.apiMetadataReads, 0);
+});
+
+test('owner RPC rejects spoofed actors, setup actions and missing or mismatched write/file targets before I/O', () => {
+  const app = harness(); app.enableInternal();
+  const request = { action: 'mutate', requestId: randomUUID(), revision: 'a'.repeat(64), operation: 'payment.save', payload: payment(), target: app.target() };
+  for (const input of [
+    { ...request, actor: { type: 'google-user', email: 'spoofed@example.test' } },
+    { action: 'setupBackend' }, { action: 'readState', owner: 'owner@example.test' },
+  ]) assert.equal(app.rpc(input).code, 'INVALID_REQUEST');
+  for (const target of [undefined, null, {}, { ...app.target(), environment: 'production' }, { ...app.target(), spreadsheetId: 'wrong_synthetic_workbook_1234567890' }, { ...app.target(), extra: 'unexpected' }]) {
+    for (const input of [{ ...request, target }, { action: 'readFile', documentId: 'example-document', target }]) {
+      const result = app.rpc(input);
+      assert.equal(result.code, 'TARGET_MISMATCH');
+      assert.equal(result.saveStatus, undefined);
+    }
+  }
+  assert.equal(app.rpc({ action: 'readState', target: { ...app.target(), environment: 'production' } }).code, 'TARGET_MISMATCH');
+  assert.equal(app.rpc({ ...request, requestId: '' }).code, 'INVALID_REQUEST');
+  assert.equal(app.rpc({ ...request, payload: { large: 'x'.repeat(3100000) } }).code, 'INVALID_REQUEST');
+  for (const counter of ['openCount', 'apiMetadataReads', 'apiValueReads', 'batchCalls', 'driveOperations']) assert.equal(app.data[counter], 0);
+});
+
+test('owner RPC bootstraps the configured source and operates without a browser or server HMAC key', () => {
+  const app = harness(); app.context.setupBackend(); app.enableInternal();
+  delete app.data.properties.API_SECRET;
+  const state = app.rpc({ action: 'readState' });
+  assert.equal(state.ok, true);
+  assert.equal(state.source.spreadsheetId, app.target().spreadsheetId);
+  assert.equal(state.source.environment, 'test');
+  const result = app.rpc({ action: 'mutate', requestId: randomUUID(), revision: state.revision, operation: 'payment.save', payload: payment(), target: app.target() });
+  assert.equal(result.ok, true);
+  assert.equal(result.state.plots[0].financials.aggregateReceivedCash, 100.35);
+  assert.equal(JSON.parse(app.context.doPost({ postData: { contents: '{}' } }).text).code, 'NOT_CONFIGURED', 'The separate HMAC transport still requires its signing configuration');
+});
+
+test('numeric request IDs cannot enter durable receipts through either transport', () => {
+  const app = harness(); app.enableInternal();
+  const before = app.snapshot();
+  const mutation = { action: 'mutate', revision: 'a'.repeat(64), operation: 'payment.save', payload: payment() };
+  assert.equal(app.rpc({ ...mutation, requestId: 12345678, target: app.target() }).code, 'INVALID_REQUEST');
+  assert.equal(app.call(mutation, { requestId: 12345678 }).code, 'AUTH_REQUIRED');
+  assert.equal(app.rpc({ ...mutation, requestId: randomUUID(), revision: 12345678, target: app.target() }).code, 'INVALID_REQUEST');
+  assert.equal(app.call({ ...mutation, revision: 12345678 }).code, 'INVALID_REQUEST');
+  assert.equal(app.rpc({ action: 'readFile', documentId: 12345678, target: app.target() }).code, 'INVALID_REQUEST');
+  assert.equal(app.call({ action: 'readFile', documentId: 12345678 }).code, 'INVALID_REQUEST');
+  for (const counter of ['openCount', 'apiMetadataReads', 'apiValueReads', 'batchCalls', 'driveOperations']) assert.equal(app.data[counter], 0);
+  assert.deepEqual(app.snapshot(), before);
+});
+
+test('RPC and HMAC transports share existing receipts while new RPC writes audit the verified Google owner', () => {
+  const app = harness(); app.context.setupBackend(); app.enableInternal();
+  const originalRevision = app.read().revision;
+  const previousId = randomUUID();
+  assert.equal(app.mutate('payment.save', payment(), { revision: originalRevision, requestId: previousId }).ok, true);
+  const calls = app.data.batchCalls;
+  const replay = app.rpc({ action: 'mutate', requestId: previousId, revision: originalRevision, operation: 'payment.save', payload: payment(), target: app.target() });
+  assert.equal(replay.replayed, true);
+  assert.equal(app.data.batchCalls, calls);
+  const payload = payment({ id: 'owner-payment', amount: 0.3 });
+  const request = { action: 'mutate', requestId: randomUUID(), revision: replay.revision, operation: 'payment.save', payload, target: app.target() };
+  const saved = app.rpc(request);
+  assert.equal(saved.ok, true);
+  assert.equal(app.data.batchCalls, calls + 1);
+  assert.equal(saved.state.plots[0].financials.aggregateReceivedCash, 100.65);
+  const record = app.data.sheets.find(sheet => sheet.title === 'App Transactions').values.slice(1).map(row => JSON.parse(row[1])).find(record => record.id === payload.id);
+  assert.deepEqual(record.updatedBy, { type: 'google-user', email: 'owner@example.test', deployment: 'apps-script-internal' });
+  const receipt = app.data.sheets.find(sheet => sheet.title === 'App Operations').values.slice(1).map(row => JSON.parse(row[1])).find(record => record.id === request.requestId);
+  assert.deepEqual(receipt.actor, record.updatedBy);
+  assert.equal(app.mutate(request.operation, payload, { revision: request.revision, requestId: request.requestId }).replayed, true);
+  assert.equal(app.rpc({ ...request, payload: { ...payload, amount: 1 } }).code, 'IDEMPOTENCY_CONFLICT');
+  assert.equal(app.data.batchCalls, calls + 1);
+});
+
+test('RPC saves preserve exact precommit outcomes and uncertain-commit recovery during maintenance', () => {
+  const app = harness(); app.context.setupBackend(); app.enableInternal();
+  const revision = app.rpc({ action: 'readState' }).revision;
+  const invalidRequest = { action: 'mutate', requestId: randomUUID(), revision, operation: 'payment.save', payload: payment({ amount: 0.001 }), target: app.target() };
+  const invalid = app.rpc(invalidRequest);
+  assert.equal(invalid.code, 'INVALID_REQUEST');
+  assert.equal(invalid.saveStatus, 'not_committed');
+  assert.equal(invalid.requestId, invalidRequest.requestId);
+  assert.equal(invalid.spreadsheetId, app.target().spreadsheetId);
+  assert.equal(invalid.environment, 'test');
+  const request = { ...invalidRequest, requestId: randomUUID(), payload: payment() };
+  const batches = app.data.batchCalls;
+  app.data.failReadAfterNextBatch = true;
+  const failed = app.rpc(request);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.saveStatus, 'unknown');
+  assert.equal(failed.requestId, request.requestId);
+  assert.equal(app.data.sheets.find(sheet => sheet.title === 'Plot Master').values[1][10], 100.35);
+  app.data.properties.WRITES_ENABLED = 'false';
+  const replay = app.rpc(request);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.state.capabilities.write, false);
+  assert.equal(app.data.batchCalls, batches + 1);
+  const rejected = app.rpc({ ...request, requestId: randomUUID(), revision: replay.revision, payload: payment({ id: 'disabled-new-payment' }) });
+  assert.equal(rejected.code, 'WRITES_DISABLED');
+  assert.equal(rejected.saveStatus, 'not_committed');
+  assert.equal(app.data.batchCalls, batches + 1);
+});
+
+test('owner RPC reuses private uploads and validates active-file bytes before returning them', () => {
+  const app = harness(); app.context.setupBackend(); app.enableInternal();
+  const revision = app.rpc({ action: 'readState' }).revision;
+  const payload = { id: 'owner-document', plotNo: 1, name: 'Example.pdf', mimeType: 'application/pdf', base64: Buffer.from('%PDF-1.4\nExample').toString('base64'), kind: 'document' };
+  const request = { action: 'mutate', requestId: randomUUID(), revision, operation: 'document.upload', payload, target: app.target() };
+  app.data.failNextBatch = true;
+  assert.equal(app.rpc(request).saveStatus, 'unknown');
+  assert.equal(app.data.fileCreates, 1);
+  const saved = app.rpc(request);
+  assert.equal(saved.ok, true);
+  assert.equal(app.data.fileCreates, 1);
+  const fileRequest = { action: 'readFile', documentId: payload.id, target: app.target() };
+  const file = app.rpc(fileRequest);
+  assert.equal(file.ok, true);
+  assert.equal(file.schemaVersion, 2);
+  assert.equal(file.spreadsheetId, app.target().spreadsheetId);
+  assert.equal(file.environment, 'test');
+  assert.equal(file.documentId, payload.id);
+  assert.equal(file.base64, payload.base64);
+  assert.equal(file.size, Buffer.from(payload.base64, 'base64').length);
+  const reads = app.data.driveOperations;
+  assert.equal(app.rpc({ ...fileRequest, documentId: app.data.files[0].id }).code, 'NOT_FOUND');
+  assert.equal(app.data.driveOperations, reads, 'A raw Drive file ID is not an attachment ID');
+  app.data.files[0].bytes = [...Buffer.from('Invalid replacement content')];
+  const corrupt = app.rpc(fileRequest);
+  assert.equal(corrupt.code, 'INVALID_REQUEST');
+  assert.equal(corrupt.base64, undefined);
+  app.data.files[0].bytes = [...Buffer.from(payload.base64, 'base64')];
+  app.data.files[0].mimeType = 'text/html';
+  assert.equal(app.rpc(fileRequest).code, 'INVALID_REQUEST');
+  app.data.files[0].mimeType = payload.mimeType;
+  const unlink = app.rpc({ action: 'mutate', requestId: randomUUID(), revision: saved.revision, operation: 'document.unlink', payload: { id: payload.id, plotNo: 1, reason: 'Unlink synthetic attachment' }, target: app.target() });
+  assert.equal(unlink.ok, true);
+  assert.equal(app.rpc(fileRequest).code, 'NOT_FOUND');
+  assert.equal(app.data.files.length, 1);
+});
+
+test('the HTML RPC surface exposes only guarded entry points and the manifest requests verified email identity', async () => {
+  const publicFunctions = [...source.matchAll(/^function ([A-Za-z0-9_]+)\(/gm)].map(match => match[1]).filter(name => !name.endsWith('_')).sort();
+  assert.deepEqual(publicFunctions, ['backendHealth', 'doGet', 'doPost', 'nisargInternalRequest', 'setupBackend']);
+  const manifest = JSON.parse(await readFile(new URL('../apps-script/appsscript.json', import.meta.url), 'utf8'));
+  assert.ok(manifest.oauthScopes.includes('https://www.googleapis.com/auth/userinfo.email'));
 });
 
 test('GAS setup is additive and idempotent; signed reads have no writes', () => {

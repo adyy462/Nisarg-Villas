@@ -1,23 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPendingJournal, isConfirmedRejection, recoverJournaledSave, RECOVERY_SOURCE_MISMATCH, sendJournaledSave } from './pending-journal';
+import { readWorkspace as readTransport, mutateWorkspace } from './workspace-transport.js';
 
 function checkState(value) {
   if (!value || value.ok !== true || value.schemaVersion !== 2 || typeof value.revision !== 'string' || !value.source?.spreadsheetId || !['test', 'production'].includes(value.source.environment) || !Array.isArray(value.plots) || !Array.isArray(value.enquiries) || !Array.isArray(value.expenditures) || !value.capabilities || !Number.isFinite(Date.parse(value.loadedAt || ''))) throw new Error('The backend returned an unexpected workspace format.');
   return value;
 }
-async function parseResponse(response) {
-  let body;
-  try { body = await response.json(); } catch { throw new Error(`The server returned an unreadable response (HTTP ${response.status}).`); }
-  if (!response.ok || body?.ok !== true) {
-    const error = new Error(typeof body?.error === 'string' ? body.error : `The request failed (HTTP ${response.status}).`);
-    error.code = body?.code;
-    error.saveStatus = body?.saveStatus;
-    error.requestId = body?.requestId;
-    throw error;
-  }
-  return body;
-}
-
 export function useWorkspace() {
   const journal = useRef(null);
   if (!journal.current) journal.current = createPendingJournal();
@@ -63,8 +51,7 @@ export function useWorkspace() {
     syncJournal();
     if (mounted.current) { setLoading(true); setError(''); }
     try {
-      const response = await fetch('/api/state', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
-      const next = checkState(await parseResponse(response));
+      const next = checkState(await readTransport({ signal: controller.signal, source: stateRef.current?.source }));
       if (mounted.current && sequence === generation.current) accept(next);
       // An aborted or superseded read must never authorize recovery.
       return sequence === generation.current && !controller.signal.aborted ? next : null;
@@ -94,10 +81,7 @@ export function useWorkspace() {
     try {
       const next = await sendJournaledSave({
         journal: journal.current, request, source, checkState, retainRejected,
-        send: async original => {
-          const response = await fetch('/api/mutate', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(original), signal: controller.signal });
-          return parseResponse(response);
-        },
+        send: original => mutateWorkspace(original, source, { signal: controller.signal }),
       });
       accept(next);
       return next;
@@ -160,7 +144,7 @@ export function useWorkspace() {
     } finally {
       syncJournal();
     }
-    // prepare persisted and verified the exact envelope before any POST.
+    // Persist and verify the exact envelope before either HTTP or Google RPC.
     beginSave();
     let conflict = false;
     try {

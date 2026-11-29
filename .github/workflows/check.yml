@@ -33,3 +33,7 @@ jobs:
         run: npm run check
       - name: Build application
         run: npm run build
+      - name: Build internal Google application
+        run: npm run build:google
+      - name: Check generated Google interface
+        run: git diff --exit-code -- apps-script/Index.html

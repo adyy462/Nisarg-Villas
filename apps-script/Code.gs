@@ -25,10 +25,10 @@ function backendError_(code, message) {
 function jsonOutput_(value) {
   return ContentService.createTextOutput(JSON.stringify(value)).setMimeType(ContentService.MimeType.JSON);
 }
-function config_() {
-  var properties = PropertiesService.getScriptProperties().getProperties();
+function config_(requireSigningKey, properties) {
+  properties = properties || PropertiesService.getScriptProperties().getProperties();
   if (!/^[A-Za-z0-9_-]{20,200}$/.test(properties.SPREADSHEET_ID || '')) backendError_('NOT_CONFIGURED', 'The spreadsheet is not configured.');
-  if (!/^[a-fA-F0-9]{64}$/.test(properties.API_SECRET || '')) backendError_('NOT_CONFIGURED', 'The backend signing key is not configured.');
+  if (requireSigningKey !== false && !/^[a-fA-F0-9]{64}$/.test(properties.API_SECRET || '')) backendError_('NOT_CONFIGURED', 'The backend signing key is not configured.');
   if (['test', 'production'].indexOf(properties.APP_ENVIRONMENT) < 0) backendError_('NOT_CONFIGURED', 'APP_ENVIRONMENT must be test or production.');
   return {
     spreadsheetId: properties.SPREADSHEET_ID,
@@ -58,13 +58,28 @@ function keys_(value, allowed) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) backendError_('INVALID_REQUEST', 'An object is required.');
   Object.keys(value).forEach(function(key) { if (allowed.indexOf(key) < 0) backendError_('INVALID_REQUEST', 'Unsupported request field: ' + key); });
 }
+function requireTarget_(target, config) {
+  if (!target || typeof target !== 'object' || Array.isArray(target) || Object.keys(target).length !== 2 ||
+      !Object.prototype.hasOwnProperty.call(target, 'spreadsheetId') || !Object.prototype.hasOwnProperty.call(target, 'environment') ||
+      target.spreadsheetId !== config.spreadsheetId || target.environment !== config.environment) {
+    backendError_('TARGET_MISMATCH', 'The request target does not match this backend workbook and environment.');
+  }
+}
+function requestIdentity_(envelope, payload) {
+  // Preserve the historical business hash across both authenticated transports.
+  // Neither the verified actor nor the independently checked target changes it.
+  var identity = payload.action === 'mutate'
+    ? { action: payload.action, revision: payload.revision, operation: payload.operation, payload: payload.payload }
+    : payload;
+  return { envelope: envelope, payload: payload, hash: digest_(stable_(identity)) };
+}
 function authenticate_(event, config) {
   var raw = event && event.postData && event.postData.contents;
   if (typeof raw !== 'string' || raw.length > 4500000) backendError_('AUTH_REQUIRED', 'A bounded signed request is required.');
   var envelope;
   try { envelope = JSON.parse(raw); } catch (_) { backendError_('AUTH_REQUIRED', 'Invalid signed request.'); }
   keys_(envelope, ['protocol', 'requestId', 'issuedAt', 'payload', 'signature']);
-  if (envelope.protocol !== 2 || !/^[A-Za-z0-9_-]{8,128}$/.test(envelope.requestId || '') || !Number.isSafeInteger(envelope.issuedAt) || Math.abs(Date.now() - envelope.issuedAt) > 300000 || typeof envelope.payload !== 'string' || !/^[A-Za-z0-9_-]+$/.test(envelope.payload) || typeof envelope.signature !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(envelope.signature)) {
+  if (envelope.protocol !== 2 || typeof envelope.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(envelope.requestId) || !Number.isSafeInteger(envelope.issuedAt) || Math.abs(Date.now() - envelope.issuedAt) > 300000 || typeof envelope.payload !== 'string' || !/^[A-Za-z0-9_-]+$/.test(envelope.payload) || typeof envelope.signature !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(envelope.signature)) {
     backendError_('AUTH_REQUIRED', 'Invalid or expired signed request.');
   }
   var message = '2.' + envelope.requestId + '.' + envelope.issuedAt + '.' + envelope.payload;
@@ -78,23 +93,54 @@ function authenticate_(event, config) {
     : payload && payload.action === 'readFile' ? ['action', 'documentId', 'target', 'actor'] : ['action', 'target', 'actor'];
   keys_(payload, allowed);
   if (['readState', 'mutate', 'readFile'].indexOf(payload.action) < 0) backendError_('INVALID_REQUEST', 'Unsupported action.');
-  var target = payload.target;
-  if (!target || typeof target !== 'object' || Array.isArray(target) || Object.keys(target).length !== 2 ||
-      !Object.prototype.hasOwnProperty.call(target, 'spreadsheetId') || !Object.prototype.hasOwnProperty.call(target, 'environment') ||
-      target.spreadsheetId !== config.spreadsheetId || target.environment !== config.environment) {
-    backendError_('TARGET_MISMATCH', 'The signed request target does not match this backend workbook and environment.');
-  }
+  requireTarget_(payload.target, config);
   keys_(payload.actor, ['type', 'deployment']);
   if (payload.actor.type !== 'vercel-deployment' || typeof payload.actor.deployment !== 'string' || !payload.actor.deployment || payload.actor.deployment.length > 300) backendError_('AUTH_REQUIRED', 'A valid signed service actor is required.');
-  if (payload.action === 'mutate' && (!/^[a-f0-9]{64}$/.test(payload.revision || '') || typeof payload.operation !== 'string' || !payload.payload || typeof payload.payload !== 'object' || Array.isArray(payload.payload))) backendError_('INVALID_REQUEST', 'A mutation requires revision, operation, and payload.');
-  if (payload.action === 'readFile' && !/^[A-Za-z0-9_-]{1,128}$/.test(payload.documentId || '')) backendError_('INVALID_REQUEST', 'A valid document ID is required.');
-  // Keep the pre-target-binding business hash exactly unchanged so previously
-  // committed requests still replay. Target and actor are covered by the HMAC;
-  // the target was checked above before any Sheet/Drive or receipt access.
-  var identity = payload.action === 'mutate'
-    ? { action: payload.action, revision: payload.revision, operation: payload.operation, payload: payload.payload }
-    : payload;
-  return { envelope: envelope, payload: payload, hash: digest_(stable_(identity)) };
+  if (payload.action === 'mutate' && (typeof payload.revision !== 'string' || !/^[a-f0-9]{64}$/.test(payload.revision) || typeof payload.operation !== 'string' || !payload.payload || typeof payload.payload !== 'object' || Array.isArray(payload.payload))) backendError_('INVALID_REQUEST', 'A mutation requires revision, operation, and payload.');
+  if (payload.action === 'readFile' && (typeof payload.documentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(payload.documentId))) backendError_('INVALID_REQUEST', 'A valid document ID is required.');
+  return requestIdentity_(envelope, payload);
+}
+function internalOwner_(properties, allowDisabled) {
+  properties = properties || PropertiesService.getScriptProperties().getProperties();
+  if (!allowDisabled && properties.INTERNAL_APP_ENABLED !== 'true') backendError_('INTERNAL_APP_DISABLED', 'The internal Google application is not enabled.');
+  var owner = String(properties.INTERNAL_OWNER_EMAIL || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(owner) || owner.length > 254) backendError_('NOT_CONFIGURED', 'The internal application owner is not configured.');
+  // Execute-as-owner makes the effective user the owner for every visitor.
+  // The independently identified active user must also be that same owner.
+  var active = String(Session.getActiveUser().getEmail() || '').trim().toLowerCase();
+  var effective = String(Session.getEffectiveUser().getEmail() || '').trim().toLowerCase();
+  if (!active || !effective || active !== owner || effective !== owner) backendError_('AUTH_REQUIRED', 'Sign in as the authorized internal application owner.');
+  return { type: 'google-user', email: active, deployment: 'apps-script-internal' };
+}
+function guardEditorEntry_() {
+  var properties = PropertiesService.getScriptProperties().getProperties();
+  // Keep the editor entry points guarded after disabling an already configured
+  // UI, since an earlier HTML page can still have a live google.script.run bridge.
+  if (properties.INTERNAL_APP_ENABLED === 'true' || properties.INTERNAL_OWNER_EMAIL) internalOwner_(properties, true);
+  return properties;
+}
+function authenticateInternal_(input, config, actor) {
+  var serialized;
+  try { serialized = JSON.stringify(input); } catch (_) { backendError_('INVALID_REQUEST', 'A bounded JSON request is required.'); }
+  if (typeof serialized !== 'string' || serialized.length > 3100000) backendError_('INVALID_REQUEST', 'A bounded JSON request is required.');
+  var allowed = input && input.action === 'mutate'
+    ? ['action', 'requestId', 'revision', 'operation', 'payload', 'target']
+    : input && input.action === 'readFile' ? ['action', 'documentId', 'target'] : ['action', 'target'];
+  keys_(input, allowed);
+  if (['readState', 'mutate', 'readFile'].indexOf(input.action) < 0) backendError_('INVALID_REQUEST', 'Unsupported action.');
+  // The first owner-authorized read discovers the configured source. Every
+  // write/file read is pinned to the source already accepted by the frontend.
+  if (input.action !== 'readState' || Object.prototype.hasOwnProperty.call(input, 'target')) requireTarget_(input.target, config);
+  var payload = { action: input.action, target: { spreadsheetId: config.spreadsheetId, environment: config.environment }, actor: actor };
+  var requestId = input.requestId || Utilities.getUuid();
+  if (input.action === 'mutate') {
+    if (typeof input.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(input.requestId) || typeof input.revision !== 'string' || !/^[a-f0-9]{64}$/.test(input.revision) || typeof input.operation !== 'string' || !input.payload || typeof input.payload !== 'object' || Array.isArray(input.payload)) backendError_('INVALID_REQUEST', 'A mutation requires request ID, revision, operation, and payload.');
+    payload.revision = input.revision; payload.operation = input.operation; payload.payload = input.payload;
+  } else if (input.action === 'readFile') {
+    if (typeof input.documentId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(input.documentId)) backendError_('INVALID_REQUEST', 'A valid document ID is required.');
+    payload.documentId = input.documentId;
+  }
+  return requestIdentity_({ requestId: requestId }, payload);
 }
 function withLock_(work) {
   var lock = LockService.getScriptLock();
@@ -326,15 +372,20 @@ function readFile_(loaded, config, documentId) {
   var blob = file.getBlob();
   var bytes = blob.getBytes();
   if (!bytes.length || bytes.length > 2 * 1024 * 1024) backendError_('FILE_TOO_LARGE', 'The actual file contents are empty or exceed the download limit.');
+  var encoded = Utilities.base64Encode(bytes);
+  var validated = NisargEngine.validateFile({ name: record.name, mimeType: blob.getContentType(), base64: encoded, kind: record.kind });
   return {
     ok: true, schemaVersion: 2, spreadsheetId: config.spreadsheetId, environment: config.environment,
-    documentId: record.id, name: record.name, mimeType: blob.getContentType(),
-    base64: Utilities.base64Encode(bytes), size: bytes.length
+    documentId: record.id, name: record.name, mimeType: validated.mimeType,
+    base64: encoded, size: validated.size
   };
 }
 function handleSignedRequest_(event, outcome) {
   var config = config_();
   var auth = authenticate_(event, config);
+  return executeAuthenticated_(config, auth, outcome);
+}
+function executeAuthenticated_(config, auth, outcome) {
   outcome = outcome || {};
   if (auth.payload.action === 'mutate') {
     outcome.requestId = auth.envelope.requestId;
@@ -375,29 +426,47 @@ function handleSignedRequest_(event, outcome) {
   });
 }
 
-function doGet() {
+function doGet(event) {
+  if (event && event.parameter && event.parameter.app === '1') {
+    internalOwner_();
+    return HtmlService.createHtmlOutputFromFile('Index').setTitle('Nisarg Villas').addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  }
   return jsonOutput_({ ok: true, service: 'Nisarg Villas authenticated backend', schemaVersion: 2, authenticationRequired: true });
+}
+function requestError_(error, outcome) {
+  var known = typeof error.code === 'string';
+  console.error('Backend request failed', known ? error.code : 'BACKEND_FAILURE');
+  var result = { ok: false, schemaVersion: 2, code: known ? error.code : 'BACKEND_FAILURE', error: known ? error.message : 'The backend could not finish this operation. Retry the same request; do not create a duplicate.' };
+  if (outcome.requestId) {
+    result.requestId = outcome.requestId;
+    result.spreadsheetId = outcome.spreadsheetId;
+    result.environment = outcome.environment;
+    result.saveStatus = outcome.saveStatus;
+  }
+  return result;
 }
 function doPost(event) {
   var outcome = {};
   try { return jsonOutput_(handleSignedRequest_(event, outcome)); }
-  catch (error) {
-    var known = typeof error.code === 'string';
-    console.error('Backend request failed', known ? error.code : 'BACKEND_FAILURE');
-    var result = { ok: false, schemaVersion: 2, code: known ? error.code : 'BACKEND_FAILURE', error: known ? error.message : 'The backend could not finish this operation. Retry the same request; do not create a duplicate.' };
-    if (outcome.requestId) {
-      result.requestId = outcome.requestId;
-      result.spreadsheetId = outcome.spreadsheetId;
-      result.environment = outcome.environment;
-      result.saveStatus = outcome.saveStatus;
-    }
-    return jsonOutput_(result);
+  catch (error) { return jsonOutput_(requestError_(error, outcome)); }
+}
+/** The only business RPC exposed to the owner-only HtmlService application. */
+function nisargInternalRequest(input) {
+  var outcome = {};
+  try {
+    var properties = PropertiesService.getScriptProperties().getProperties();
+    var actor = internalOwner_(properties, false);
+    var config = config_(false, properties);
+    var auth = authenticateInternal_(input, config, actor);
+    return executeAuthenticated_(config, auth, outcome);
   }
+  catch (error) { return requestError_(error, outcome); }
 }
 
 /** Run manually from the editor once, with the correct workbook configured. */
 function setupBackend() {
-  var config = config_();
+  var properties = guardEditorEntry_();
+  var config = config_(undefined, properties);
   return withLock_(function() {
     var loaded = load_(config, true);
     var now = new Date().toISOString();
@@ -413,7 +482,8 @@ function setupBackend() {
 
 /** Configuration check; does not write cells, create files, or expose secrets. */
 function backendHealth() {
-  var config = config_();
+  var properties = guardEditorEntry_();
+  var config = config_(undefined, properties);
   var loaded = load_(config, false);
   var state = state_(loaded, config);
   return { ok: true, schemaVersion: 2, environment: config.environment, plotCount: state.plots.length, writesEnabled: config.write, uploadConfigured: !!config.folderId, revision: state.revision };

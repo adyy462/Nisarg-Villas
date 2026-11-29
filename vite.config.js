@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import { createWorkspaceHandlers } from './server/workspace.js';
 
 export default defineConfig(({ mode }) => ({
+  define: { __NISARG_INTERNAL_APP__: 'false' },
   plugins: [react(), {
     name: 'nisarg-local-workspace-api',
     configureServer(server) {

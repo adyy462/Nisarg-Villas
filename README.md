@@ -1,8 +1,16 @@
 # Nisarg Villas · property workspace v2
 
-A React application for plot records, buyer receipts, resale and payout schedules, enquiries, project cash flow, and private attachments. Google Sheets stores the business records. Vercel serves the interface and a server API; an authenticated Apps Script web app performs validated reads and targeted writes.
+A React application for plot records, buyer receipts, resale and payout schedules, enquiries, project cash flow, and private attachments. Google Sheets stores the business records. The internal edition serves the complete interface from Google Apps Script and uses the signed-in Google owner account for access. It does not require Vercel or a separate hosting subscription. An optional Vercel HTTP adapter is retained for existing installations.
 
-**This repository contains the editable v2 implementation. A successful build does not establish that a live deployment is configured, protected, or ready to accept production changes.** Complete the [release checklist](docs/release-checklist.md) for the intended deployment and workbook before enabling production writes.
+**This repository contains the editable v2 implementation. A successful build does not establish that a live deployment is configured, protected, or ready to accept production changes.** Follow the [internal Google app guide](docs/internal-google-app.md) for the owner-only edition. The [earlier hosting release checklist](docs/release-checklist.md) applies to the optional Vercel deployment.
+
+## Internal app without a separate host
+
+Run `npm run build:google` to generate `apps-script/Index.html`. Deploy it with the backend in the existing environment's Apps Script project, using **Execute as me** and **Only myself**. The same React interface then opens at that deployment's `/exec?app=1` URL. Internet access and the authorized Google account are required; this is not an offline application.
+
+The internal build calls `google.script.run` directly. It contains no signing key and never falls back to a Vercel API when the Google bridge is unavailable. Every internal request checks that the active and effective Google identities both match the configured owner. Blank or mismatched identities are denied before accessing the workbook or files. Existing spreadsheet collaborators are not automatically given application access.
+
+See [configuration, deployment, verification and daily use](docs/internal-google-app.md). Google Apps Script service quotas and Google Drive storage limits still apply.
 
 ## Implemented features
 
@@ -25,8 +33,8 @@ The application uses saved Sheet data. It does not bundle a business snapshot, s
 
 ```mermaid
 flowchart TD
-  Browser["React interface"] -->|"Same-origin requests"| API["Vercel API · protected deployment"]
-  API -->|"Signed server requests"| Script["Apps Script · validation and lock"]
+  Browser["Private Google React interface"] -->|"Owner-checked RPC"| Script["Apps Script · validation and lock"]
+  API["Optional protected Vercel API"] -->|"Signed server requests"| Script
   Script -->|"Atomic business and audit batch"| Sheets["Google Sheets"]
   Script -->|"Private uploads and downloads"| Drive["Google Drive"]
 ```
