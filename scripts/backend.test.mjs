@@ -24,7 +24,7 @@ function harness() {
     batchCalls: 0, failNextBatch: false, failReadAfterNextBatch: false, failNextApiRead: false,
     staleSpreadsheetApp: false, staleApiAfterNextBatch: false, apiReadSnapshot: null,
     lockBusy: false, locked: false,
-    files: [], fileCreates: 0, driveReads: 0, requests: [],
+    files: [], fileCreates: 0, driveReads: 0, driveOperations: 0, requests: [],
   };
   const copy = value => JSON.parse(JSON.stringify(value));
   let spreadsheetAppSnapshot = null;
@@ -138,8 +138,9 @@ function harness() {
     } } },
     DriveApp: {
       Access: { ANYONE: 'anyone', ANYONE_WITH_LINK: 'link', PRIVATE: 'private' },
-      getFolderById: id => { assert.equal(id, data.properties.UPLOAD_FOLDER_ID); return { getSharingAccess: () => 'private' }; },
+      getFolderById: id => { data.driveOperations++; assert.equal(id, data.properties.UPLOAD_FOLDER_ID); return { getSharingAccess: () => 'private' }; },
       getFileById: id => {
+        data.driveOperations++;
         data.driveReads++;
         const file = data.files.find(item => item.id === id);
         if (!file) throw new Error('No file');
@@ -147,8 +148,9 @@ function harness() {
       },
     },
     Drive: { Files: {
-      list: () => ({ files: data.files.map(file => ({ ...file, size: String(file.bytes.length) })) }),
+      list: () => { data.driveOperations++; return { files: data.files.map(file => ({ ...file, size: String(file.bytes.length) })) }; },
       create: (metadata, fileBlob) => {
+        data.driveOperations++;
         data.fileCreates++;
         const saved = { ...metadata, id: 'managed_file_' + data.fileCreates + '_1234567890', bytes: [...fileBlob.buffer] };
         data.files.push(saved);
@@ -161,8 +163,10 @@ function harness() {
   });
   vm.runInContext(generated + '\n' + source, context);
   data.sheets[0].values = [Array.from(context.NISARG_MASTER_HEADERS), row()];
-  function signed(payload, { requestId = randomUUID(), issuedAt = Date.now(), decodedHexKey = false, signerActor = actor } = {}) {
-    const encoded = Buffer.from(JSON.stringify({ ...payload, actor: signerActor }), 'utf8').toString('base64url');
+  function signed(payload, { requestId = randomUUID(), issuedAt = Date.now(), decodedHexKey = false, signerActor = actor, target = { spreadsheetId: data.properties.SPREADSHEET_ID, environment: data.properties.APP_ENVIRONMENT }, omitTarget = false } = {}) {
+    const body = { ...payload, actor: signerActor };
+    if (omitTarget) delete body.target; else body.target = target;
+    const encoded = Buffer.from(JSON.stringify(body), 'utf8').toString('base64url');
     const key = decodedHexKey ? Buffer.from(data.properties.API_SECRET, 'hex') : data.properties.API_SECRET;
     const signature = createHmac('sha256', key).update('2.' + requestId + '.' + issuedAt + '.' + encoded).digest('base64url');
     return { postData: { contents: JSON.stringify({ protocol: 2, requestId, issuedAt, payload: encoded, signature }) } };
@@ -304,6 +308,67 @@ test('GAS authenticates before opening the workbook; HMAC uses the string key', 
   assert.equal(app.data.apiMetadataReads, 0);
   assert.equal(app.data.apiValueReads, 0);
   assert.equal(app.data.batchCalls, 0);
+});
+
+test('every signed action requires the exact workbook and environment before any Sheets or Drive access', () => {
+  const app = harness();
+  const original = app.snapshot();
+  const target = { spreadsheetId: app.data.properties.SPREADSHEET_ID, environment: 'test' };
+  const actions = [
+    { action: 'readState' },
+    { action: 'readFile', documentId: 'example-document' },
+    { action: 'mutate', revision: 'a'.repeat(64), operation: 'payment.save', payload: payment() },
+    { action: 'mutate', revision: 'a'.repeat(64), operation: 'document.upload', payload: { id: 'example-document', plotNo: 1, name: 'Example.pdf', mimeType: 'application/pdf', base64: Buffer.from('%PDF-1.7\nExample').toString('base64'), kind: 'document' } },
+  ];
+  const invalidTargets = [
+    { omitTarget: true }, { target: null }, { target: [] }, { target: 'test' }, { target: {} },
+    { target: { spreadsheetId: target.spreadsheetId } }, { target: { environment: 'test' } },
+    { target: { ...target, spreadsheetId: 'different_synthetic_workbook_1234567890' } },
+    { target: { ...target, environment: 'production' } },
+    { target: { ...target, spreadsheetId: 123 } },
+    { target: { ...target, extra: 'not permitted' } },
+  ];
+  for (const action of actions) {
+    for (const options of invalidTargets) {
+      const result = app.call(action, options);
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'TARGET_MISMATCH', action.action + ' must reject a missing or inexact signed target');
+      assert.equal(result.saveStatus, undefined, 'Target rejection has not looked up the request receipt and cannot declare a prior save uncommitted');
+    }
+  }
+  for (const counter of ['openCount', 'spreadsheetAppReads', 'apiMetadataReads', 'apiValueReads', 'batchCalls', 'driveOperations', 'driveReads', 'fileCreates']) {
+    assert.equal(app.data[counter], 0, counter + ' must remain zero for every rejected target');
+  }
+  assert.deepEqual(app.snapshot(), original);
+  assert.deepEqual(app.data.files, []);
+});
+
+test('a valid signature cannot reach a workbook or environment retargeted under the same key', () => {
+  for (const [property, value] of [['SPREADSHEET_ID', 'retargeted_synthetic_workbook_1234567890'], ['APP_ENVIRONMENT', 'production']]) {
+    const app = harness();
+    const original = app.snapshot();
+    const event = app.signed({ action: 'mutate', revision: 'a'.repeat(64), operation: 'payment.save', payload: payment() });
+    app.data.properties[property] = value;
+    const result = JSON.parse(app.context.doPost(event).text);
+    assert.equal(result.code, 'TARGET_MISMATCH');
+    for (const counter of ['openCount', 'apiMetadataReads', 'apiValueReads', 'batchCalls', 'driveOperations']) assert.equal(app.data[counter], 0);
+    assert.deepEqual(app.snapshot(), original);
+  }
+});
+
+test('the destination is covered by the signature and cannot be rewritten in transit', () => {
+  const app = harness();
+  const event = app.signed({ action: 'readState' });
+  const envelope = JSON.parse(event.postData.contents);
+  const payload = JSON.parse(Buffer.from(envelope.payload, 'base64url').toString('utf8'));
+  payload.target.environment = 'production';
+  envelope.payload = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const result = JSON.parse(app.context.doPost({ postData: { contents: JSON.stringify(envelope) } }).text);
+  assert.equal(result.code, 'AUTH_REQUIRED');
+  assert.equal(app.data.apiMetadataReads, 0);
+  assert.equal(app.data.apiValueReads, 0);
+  assert.equal(app.data.batchCalls, 0);
+  assert.equal(app.data.driveOperations, 0);
 });
 
 test('GAS setup is additive and idempotent; signed reads have no writes', () => {
@@ -486,6 +551,34 @@ test('GAS commits financial values, receipt and audit atomically; exact replay i
   assert.equal(app.mutate('payment.save', payment({ id: 'payment-2' }), { revision }).code, 'REVISION_CONFLICT');
   assert.equal(app.data.batchCalls, calls);
   assert.ok(app.data.sheets.find(sheet => sheet.title === 'App Operations').values.some(entry => entry[0] === requestId));
+});
+
+test('target-bound retries acknowledge receipts created with the pre-upgrade business hash', () => {
+  const app = harness(); app.context.setupBackend();
+  const config = app.context.config_();
+  const loaded = app.context.load_(config, false);
+  const requestId = randomUUID();
+  // This explicit alphabetical JSON is the historical receipt identity. It has
+  // no target or actor and does not call the upgraded authenticate_/stable_.
+  const legacyIdentity = {
+    action: 'mutate', operation: 'payment.save',
+    payload: { amount: 0.2, date: '2026-11-29', id: 'legacy-payment', ledger: 'primary', mode: 'Cash', note: '', plotNo: 1, reference: 'Previously committed synthetic request' },
+    revision: loaded.revision,
+  };
+  const legacyHash = createHash('sha256').update(JSON.stringify(legacyIdentity), 'utf8').digest('hex');
+  const next = Engine.applyMutation(loaded.snapshot, legacyIdentity.operation, legacyIdentity.payload, options);
+  app.context.commit_(config, loaded, next, { id: requestId, hash: legacyHash, operation: legacyIdentity.operation, actor, reason: '', now });
+  const before = app.snapshot();
+  const batches = app.data.batchCalls;
+  const receipt = app.data.sheets.find(sheet => sheet.title === 'App Operations').values.slice(1).map(row => JSON.parse(row[1])).find(record => record.id === requestId);
+  assert.equal(receipt.payloadHash, legacyHash);
+  const replay = app.call(legacyIdentity, { requestId, signerActor: { type: 'vercel-deployment', deployment: 'replacement-deployment.vercel.app' } });
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.state.plots[0].financials.paymentHistory.length, 1);
+  assert.equal(replay.state.plots[0].financials.aggregateReceivedCash, 100.35);
+  assert.equal(app.data.batchCalls, batches);
+  assert.deepEqual(app.snapshot(), before, 'An upgraded retry must leave the original transaction, receipt and audit unchanged');
 });
 
 test('a rejected batch leaves all records unchanged and a retry applies exactly once', () => {

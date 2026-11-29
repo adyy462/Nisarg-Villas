@@ -47,6 +47,7 @@ Test the preview deployment, generated deployment URLs, branch aliases and every
 - [ ] An authorized project user can sign in and load the intended app. An account without project access cannot load its data. Verify user access with the account owner; this application does not implement its own per-user roles.
 - [ ] `NISARG_API_ACCESS_MODE=vercel-protected` is set only after those checks. Verify that the custom-domain guard remains in place; custom domains are not a supported deployment route in this version.
 - [ ] A direct Apps Script `GET` returns health metadata only. Unsigned, incorrectly signed and expired POST requests are rejected without returning business records or changing the workbook. Do not put the signing secret in browser tools to perform this check; use an authorized private server test.
+- [ ] Review the transport regression results: signed `readState`, `mutate` and `readFile` requests with missing, malformed, wrong-workbook or wrong-environment targets are rejected before any Sheets or Drive access. A backend retargeted under the same test key must reject a request signed for its previous target. The application server supplies this target from its configuration, never browser input.
 - [ ] The workbook and upload folder are restricted to intended users. Unauthenticated direct Sheet access cannot edit records. Disable legacy unauthenticated writer deployments so they cannot bypass v2 validation or audit.
 
 If an account, permission, deployment policy or approval review prevents a required step, record that blocker and stop before production enablement. Do not bypass the access control to finish a test.
@@ -88,6 +89,7 @@ Create clearly labelled disposable test records. Use test-only plot numbers and 
 ## 6. Verify retries, conflicts and recovery
 
 - [ ] Capture one successful test `/api/mutate` JSON body privately. Resend **the identical** `requestId`, `revision`, `operation` and `payload` from the same authenticated origin. Expect `ok:true`, the same request ID and `replayed:true`; exactly one business entry exists and no second mutation is applied.
+- [ ] For a transport upgrade, confirm the compatibility regression acknowledges a receipt created with the previous business hash. Preserve existing receipts and pending journals; install matching server/backend releases, then retry the original request. Its new signed target must not change its business hash or create a second payment. Mixed transport versions must fail closed.
 - [ ] Resend that request ID with a changed payload. Expect `IDEMPOTENCY_CONFLICT` and no change. Do not simulate a retry by submitting a new form with a new request ID.
 - [ ] Open two views of the same test record at the same revision. Save in one, then save the stale draft in the other. Expect `REVISION_CONFLICT`; the draft is retained, canonical data refreshes and explicit review is required before a new save.
 - [ ] During a payment correction, void or remove that test entry through an independently reviewed test change and refresh the editing view. A missing or voided entry cannot be saved by choosing “keep my draft.” Confirm the existing entry is not recreated.

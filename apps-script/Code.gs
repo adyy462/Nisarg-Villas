@@ -74,16 +74,23 @@ function authenticate_(event, config) {
   try { payload = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(envelope.payload)).getDataAsString('UTF-8')); }
   catch (_) { backendError_('INVALID_REQUEST', 'The authenticated payload is not valid JSON.'); }
   var allowed = payload && payload.action === 'mutate'
-    ? ['action', 'revision', 'operation', 'payload', 'actor']
-    : payload && payload.action === 'readFile' ? ['action', 'documentId', 'actor'] : ['action', 'actor'];
+    ? ['action', 'revision', 'operation', 'payload', 'target', 'actor']
+    : payload && payload.action === 'readFile' ? ['action', 'documentId', 'target', 'actor'] : ['action', 'target', 'actor'];
   keys_(payload, allowed);
   if (['readState', 'mutate', 'readFile'].indexOf(payload.action) < 0) backendError_('INVALID_REQUEST', 'Unsupported action.');
+  var target = payload.target;
+  if (!target || typeof target !== 'object' || Array.isArray(target) || Object.keys(target).length !== 2 ||
+      !Object.prototype.hasOwnProperty.call(target, 'spreadsheetId') || !Object.prototype.hasOwnProperty.call(target, 'environment') ||
+      target.spreadsheetId !== config.spreadsheetId || target.environment !== config.environment) {
+    backendError_('TARGET_MISMATCH', 'The signed request target does not match this backend workbook and environment.');
+  }
   keys_(payload.actor, ['type', 'deployment']);
   if (payload.actor.type !== 'vercel-deployment' || typeof payload.actor.deployment !== 'string' || !payload.actor.deployment || payload.actor.deployment.length > 300) backendError_('AUTH_REQUIRED', 'A valid signed service actor is required.');
   if (payload.action === 'mutate' && (!/^[a-f0-9]{64}$/.test(payload.revision || '') || typeof payload.operation !== 'string' || !payload.payload || typeof payload.payload !== 'object' || Array.isArray(payload.payload))) backendError_('INVALID_REQUEST', 'A mutation requires revision, operation, and payload.');
   if (payload.action === 'readFile' && !/^[A-Za-z0-9_-]{1,128}$/.test(payload.documentId || '')) backendError_('INVALID_REQUEST', 'A valid document ID is required.');
-  // A retry after a server deployment still represents the same business
-  // operation. The current authenticated actor remains signed and audited.
+  // Keep the pre-target-binding business hash exactly unchanged so previously
+  // committed requests still replay. Target and actor are covered by the HMAC;
+  // the target was checked above before any Sheet/Drive or receipt access.
   var identity = payload.action === 'mutate'
     ? { action: payload.action, revision: payload.revision, operation: payload.operation, payload: payload.payload }
     : payload;

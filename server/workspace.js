@@ -77,7 +77,7 @@ function backendError(result, expectedSave) {
   const code = typeof result?.code === 'string' ? result.code : 'BACKEND_FAILURE';
   const conflicts = ['REVISION_CONFLICT', 'IDEMPOTENCY_CONFLICT', 'RECONCILIATION_REQUIRED', 'ARCHIVED_PLOT', 'ARCHIVED_ENQUIRY', 'ALREADY_EXISTS'];
   const validation = ['INVALID_REQUEST', 'VALIDATION_ERROR', 'NOT_FOUND', 'FILE_NOT_MANAGED', 'UPLOAD_REQUIRED'];
-  const unavailable = ['BUSY', 'NOT_CONFIGURED', 'SETUP_REQUIRED', 'UPLOAD_NOT_CONFIGURED', 'WRITES_DISABLED', 'SCHEMA_MISMATCH', 'INVALID_STATE', 'MIGRATION_REQUIRED', 'LIMIT_REACHED', 'NOT_INITIALIZED', 'CONFIGURATION_ERROR', 'READ_ONLY'];
+  const unavailable = ['BUSY', 'NOT_CONFIGURED', 'SETUP_REQUIRED', 'UPLOAD_NOT_CONFIGURED', 'WRITES_DISABLED', 'SCHEMA_MISMATCH', 'INVALID_STATE', 'MIGRATION_REQUIRED', 'LIMIT_REACHED', 'NOT_INITIALIZED', 'CONFIGURATION_ERROR', 'READ_ONLY', 'TARGET_MISMATCH'];
   const status = conflicts.includes(code) ? 409 : validation.includes(code) ? 400 : unavailable.includes(code) ? 503 : code === 'FILE_TOO_LARGE' ? 413 : 502;
   const message = typeof result?.error === 'string' ? result.error : typeof result?.message === 'string' ? result.message : 'The backend could not complete this request.';
   const uncommitted = result.saveStatus === 'not_committed' && expectedSave &&
@@ -99,7 +99,10 @@ function fileSignature(bytes, mimeType) {
 export function createWorkspaceHandlers({ env = process.env, fetcher = fetch, now = Date.now, uuid = randomUUID } = {}) {
   const actor = () => ({ type: 'vercel-deployment', deployment: env.VERCEL_URL || 'local-test' });
   async function callBackend(config, payload, requestId = uuid()) {
-    const body = JSON.stringify(signEnvelope({ ...payload, actor: actor() }, requestId, config.secret, now()));
+    // Bind the destination before the backend can read or mutate it. Both this
+    // target and the actor come from validated server configuration, not clients.
+    const target = { spreadsheetId: config.spreadsheetId, environment: config.environment };
+    const body = JSON.stringify(signEnvelope({ ...payload, target, actor: actor() }, requestId, config.secret, now()));
     const response = await fetcher(config.endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body, redirect: 'follow', cache: 'no-store', signal: AbortSignal.timeout(50000) });
     if (!response.ok) throw new Error('BACKEND_UNAVAILABLE');
     if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('BACKEND_AUTH_REQUIRED');

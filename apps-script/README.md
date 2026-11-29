@@ -44,15 +44,30 @@ guess, erase, or replace them.
 ## Request integrity and writes
 
 See docs/production-contract.md for the signed envelope and payload schemas.
-HMAC validation happens before opening the workbook. Mutations compare the global
+Every signed action includes a required `target:{spreadsheetId,environment}`
+from the application server's configuration. HMAC validation and an exact match
+against this backend's Script Properties happen before any Sheets or Drive
+access, including receipt lookup. Missing, extra or mismatched target fields
+fail closed with `TARGET_MISMATCH`. Keep response source checks enabled too.
+Mutations compare the global
 business-content revision under a ScriptLock. A single
 Sheets.Spreadsheets.batchUpdate commits the targeted business changes, aggregate
 receipt values, durable idempotency receipt, and chunked audit.
 
-Request identity includes the operation, payload, and expected revision. It
-excludes a changing server deployment name so an exact retry after deployment can
-return its durable receipt. Actor identity remains part of the authenticated
-signature and audit. Reusing the ID for different business content is rejected.
+Request identity retains the existing stable JSON hash of action, operation,
+payload and expected revision. It excludes the target and a changing server
+deployment name so an exact retry after upgrading the signed transport can
+return a pre-upgrade durable receipt. Target and actor remain part of the HMAC;
+the actor is also audited. Reusing the ID for different business content is
+rejected.
+
+Deploy matching application-server and Apps Script releases. There is no
+targetless fallback: mixed releases reject requests until both are upgraded.
+Preserve pending save journals, request IDs and durable receipts during rollout.
+Retry an unresolved request with its original revision, operation and payload;
+the upgraded server adds the validated target and a fresh signed timestamp.
+Never create a replacement payment merely because an upgrade interrupted its
+acknowledgement.
 
 The lock serializes this script's writers; it does not lock human Sheet editors.
 Observed external changes invalidate revisions. Changes to receipt aggregates

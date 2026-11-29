@@ -7,7 +7,7 @@ This file describes the implementation contract, not a claim that a deployment h
 - `GET /api/state`: canonical state below, no cache.
 - `POST /api/mutate`: `{requestId, revision, operation, payload}`. Exact acknowledgement `{ok:true, requestId, revision, state}` is required before showing success.
 - `GET /api/file?documentId=...`: authorized private document download/preview.
-- Same-origin JSON mutations only. The Vercel Authentication gate must protect **all** deployments/production aliases. No browser-supplied actor is trusted as authenticated identity.
+- Same-origin JSON mutations only. The Vercel Authentication gate must protect **all** deployments/production aliases. No browser-supplied actor or backend target is accepted; both come from the application server's validated configuration.
 
 Canonical state: `{ok:true, schemaVersion:2, revision, loadedAt, source:{spreadsheetId,sheetName:'Plot Master',environment:'test'|'production',readOnly:false}, capabilities:{write:true,upload:true}, plots, enquiries, expenditures, warnings}`.
 
@@ -45,15 +45,19 @@ Canonical enquiries additionally contain `archived,createdAt,updatedAt`; cash fl
 
 ## Apps Script transport and storage
 
-Signed POST envelope: `{protocol:2,requestId,issuedAt,payload,signature}`. `payload` is base64url of UTF-8 JSON `{action:'readState'|'mutate'|'readFile',revision?,operation?,payload?,documentId?,actor:{type:'vercel-deployment',deployment:string}}`.
+Signed POST envelope: `{protocol:2,requestId,issuedAt,payload,signature}`. `payload` is base64url of UTF-8 JSON `{action:'readState'|'mutate'|'readFile',target:{spreadsheetId,environment:'test'|'production'},revision?,operation?,payload?,documentId?,actor:{type:'vercel-deployment',deployment:string}}`.
 
 HMAC input is the exact string `2.requestId.issuedAt.payload`; SHA-256 signature is base64url without padding. Both sides use the same 32-byte key represented as a 64-character hex **string key** (UTF-8 string bytes, not hex-decoded). Reject signatures/timestamps older than 5 minutes before opening the spreadsheet. Read requests also require authentication. `doGet` is health-only.
+
+Every signed action requires exactly the two target fields shown above, populated from the server's `PLOTS_SPREADSHEET_ID` and `NISARG_ENVIRONMENT`. After verifying the signature, Apps Script requires an exact match with its `SPREADSHEET_ID` and `APP_ENVIRONMENT` before any Sheets or Drive access, including receipt lookup. Missing, malformed or mismatched targets return `TARGET_MISMATCH`; there is no targetless compatibility fallback. Response source/environment validation remains required as a separate check.
 
 Script Properties: `SPREADSHEET_ID`, `API_SECRET`, `UPLOAD_FOLDER_ID`, `APP_ENVIRONMENT` (`test`/`production`), `WRITES_ENABLED` (`true`). Vercel server variables: `PLOTS_APPS_SCRIPT_URL`, `PLOTS_SPREADSHEET_ID`, `PLOTS_API_SECRET`, `NISARG_ENVIRONMENT`, `NISARG_API_ACCESS_MODE=vercel-protected`. Real values are never source constants.
 
 Keep Plot Master A:T intact. Add app-owned tables (prefer uniform ID/JSON records for flexible metadata; one row per transaction/record): `App Plot Details`, `App Transactions`, `App Enquiries`, `App Cash Flow`, `App Documents`, `App Operations`. Preserve all existing unrelated tabs and P:T raw cells until an explicit compatible operation changes them. Initial setup captures opening J/K once, minus any validated persisted initial itemized entries if present. Do not import preview seed data.
 
-For each mutation, acquire ScriptLock; authenticate; check durable requestId/hash receipt; compare revision; validate complete payload and aggregate reconciliation; construct targeted writes; commit business data, aggregate updates and durable operation/audit receipt in a **single** `Sheets.Spreadsheets.batchUpdate`. Repeated identical requests return success without duplicating the mutation; reuse with changed payload fails. No clear-and-replace sheet sync. Record generic service actor accurately; do not invent verified human identity.
+For each mutation, authenticate and validate the target; acquire ScriptLock; check durable requestId/hash receipt; compare revision; validate complete payload and aggregate reconciliation; construct targeted writes; commit business data, aggregate updates and durable operation/audit receipt in a **single** `Sheets.Spreadsheets.batchUpdate`. Repeated identical requests return success without duplicating the mutation; reuse with changed payload fails. No clear-and-replace sheet sync. Record generic service actor accurately; do not invent verified human identity.
+
+The durable mutation hash remains SHA-256 of the stable, recursively key-sorted JSON `{action,revision,operation,payload}`. Target and actor are covered by the request HMAC but remain excluded from this existing business hash. A pending pre-upgrade request can therefore be signed with the required target and a fresh timestamp while retaining its original request ID, revision, operation and payload; an existing receipt is acknowledged without another mutation. Never clear receipts or pending journals to migrate transport versions. A target rejection occurs before receipt lookup and cannot claim that a previous save was not committed.
 
 Drive creation cannot be atomic with Sheets: validate before creating; reuse the same upload file for a retry; atomically attach it and record the receipt afterward. Do not delete files on association failure. Downloads may only access file IDs attached to active document records.
 

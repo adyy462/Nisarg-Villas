@@ -202,7 +202,7 @@ test('HMAC envelope matches an independent UTF-8 protocol vector and uses the se
   });
 });
 
-test('business reads use signed POST requests with a server-controlled deployment actor', async () => {
+test('business reads use signed POST requests with a server-controlled deployment actor and destination', async () => {
   const expectedState = canonicalState();
   const { handlers, calls } = fixture({ ok: true, state: expectedState }, PREVIEW_ENV);
   const response = await handlers.state(new Request(`${PREVIEW_ORIGIN}/api/state`));
@@ -212,7 +212,19 @@ test('business reads use signed POST requests with a server-controlled deploymen
   assert.deepEqual(await response.json(), expectedState);
   const { envelope, payload } = inspectSignedCall(calls[0]);
   assert.equal(envelope.requestId, GENERATED_ID);
-  assert.deepEqual(payload, { action: 'readState', actor: { type: 'vercel-deployment', deployment: PREVIEW_ENV.VERCEL_URL } });
+  assert.deepEqual(payload, { action: 'readState', target: { spreadsheetId: SHEET_ID, environment: 'test' }, actor: { type: 'vercel-deployment', deployment: PREVIEW_ENV.VERCEL_URL } });
+});
+
+test('signed destinations come from production server configuration despite browser hints', async () => {
+  const productionWorkbook = 'ANOTHER_SYNTHETIC_WORKBOOK_IDENTIFIER';
+  const target = { spreadsheetId: productionWorkbook, environment: 'production' };
+  const productionState = canonicalState({ source: { ...canonicalState().source, ...target } });
+  const { handlers, calls } = fixture(productionState, { ...PREVIEW_ENV, VERCEL_ENV: 'production', NISARG_ENVIRONMENT: 'production', PLOTS_SPREADSHEET_ID: productionWorkbook });
+  const response = await handlers.state(new Request(`${PREVIEW_ORIGIN}/api/state?spreadsheetId=untrusted&environment=test`, {
+    headers: { 'X-Spreadsheet-Id': 'untrusted', 'X-Environment': 'test' },
+  }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(inspectSignedCall(calls[0]).payload.target, target);
 });
 
 test('state reads reject a different workbook, environment or source tab', async () => {
@@ -257,7 +269,7 @@ test('non-JSON save requests are rejected before contacting Google', async () =>
 
 test('malformed or unsupported mutation envelopes are rejected before contacting Google', async () => {
   const { handlers, calls } = fixture(acknowledgement());
-  for (const input of [null, [], mutation({ requestId: 'x' }), mutation({ revision: '' }), mutation({ operation: 'sheet.clear' }), mutation({ payload: [] }), mutation({ payload: null }), mutation({ actor: { user: 'untrusted browser actor' } })]) {
+  for (const input of [null, [], mutation({ requestId: 'x' }), mutation({ revision: '' }), mutation({ operation: 'sheet.clear' }), mutation({ payload: [] }), mutation({ payload: null }), mutation({ actor: { user: 'untrusted browser actor' } }), mutation({ target: { spreadsheetId: 'UNTRUSTED_BROWSER_WORKBOOK', environment: 'production' } })]) {
     await expectError(await handlers.mutate(mutationRequest(input)), 400, 'INVALID_REQUEST');
   }
   await expectError(await handlers.mutate(mutationRequest(undefined, { raw: '{invalid' })), 400, 'INVALID_REQUEST');
@@ -279,7 +291,7 @@ test('a mutation is signed with the exact submitted request ID and revision befo
   assert.deepEqual(await response.json(), { ...expected, replayed: false });
   const { envelope, payload } = inspectSignedCall(calls[0]);
   assert.equal(envelope.requestId, input.requestId);
-  assert.deepEqual(payload, { action: 'mutate', revision: input.revision, operation: input.operation, payload: input.payload, actor: { type: 'vercel-deployment', deployment: 'local-test' } });
+  assert.deepEqual(payload, { action: 'mutate', revision: input.revision, operation: input.operation, payload: input.payload, target: { spreadsheetId: SHEET_ID, environment: 'test' }, actor: { type: 'vercel-deployment', deployment: 'local-test' } });
 });
 
 test('mutation success requires the exact request ID and matching canonical revision', async () => {
@@ -311,7 +323,7 @@ test('backend conflicts retain their conflict code and readable explanation', as
 });
 
 test('backend authorization, busy, validation and read-only failures are not successes', async () => {
-  for (const [code, status] of [['AUTH_FAILED', 502], ['BUSY', 503], ['VALIDATION_ERROR', 400], ['READ_ONLY', 503], ['NOT_INITIALIZED', 503]]) {
+  for (const [code, status] of [['AUTH_FAILED', 502], ['BUSY', 503], ['VALIDATION_ERROR', 400], ['READ_ONLY', 503], ['NOT_INITIALIZED', 503], ['TARGET_MISMATCH', 503]]) {
     const { handlers } = fixture({ ok: false, code, error: 'Example backend rejection.' });
     await expectError(await handlers.mutate(mutationRequest()), status, code);
   }
@@ -366,7 +378,7 @@ test('document downloads require an association ID and never accept a raw Drive 
   assert.equal(calls.length, 0);
   const response = await handlers.file(new Request(`${LOCAL_ORIGIN}/api/file?documentId=${DOCUMENT_ID}&fileId=ignored-raw-id`));
   assert.equal(response.status, 200);
-  assert.deepEqual(inspectSignedCall(calls[0]).payload, { action: 'readFile', documentId: DOCUMENT_ID, actor: { type: 'vercel-deployment', deployment: 'local-test' } });
+  assert.deepEqual(inspectSignedCall(calls[0]).payload, { action: 'readFile', documentId: DOCUMENT_ID, target: { spreadsheetId: SHEET_ID, environment: 'test' }, actor: { type: 'vercel-deployment', deployment: 'local-test' } });
 });
 
 test('valid managed files return only verified bytes with private download headers', async () => {
