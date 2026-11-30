@@ -543,3 +543,29 @@
   #nisarg-villas-root .metric-card { box-shadow: none; }
   #nisarg-villas-root dialog.nv-dialog { display: none; }
 }
+
+/* Branding: preserve the existing green palette. A light plate allows the
+   original transparent dark-green/orange Nisarg logo to remain legible. */
+#nisarg-villas-root .brand-logo-plate {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: #f8faf5;
+  padding: 9px 12px;
+  min-height: 64px;
+}
+#nisarg-villas-root .brand-logo-plate img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 190px;
+  object-fit: contain;
+}
+#nisarg-villas-root .brand-logo-unlock {
+  max-width: 225px;
+  margin-bottom: 18px;
+  border: 1px solid #e3eae4;
+}
+#nisarg-villas-root .brand-logo-unlock img { max-width: 192px; }
