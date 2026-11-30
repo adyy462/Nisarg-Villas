@@ -38,6 +38,44 @@ function config_(requireSigningKey, properties) {
     write: properties.WRITES_ENABLED === 'true'
   };
 }
+/**
+ * Drive document operations are restricted to two exact, named folders:
+ * the Villa Plots Layouts root and its direct-child DEEDS folder.
+ * This is a server-side allowlist; it does not by itself narrow OAuth scopes.
+ */
+function allowedDocumentFolders_() {
+  var p = PropertiesService.getScriptProperties().getProperties();
+  var valid = /^[A-Za-z0-9_-]{10,200}$/;
+  var layouts = p.REFERENCE_FOLDER_ID || '';
+  var deeds = p.DEEDS_FOLDER_ID || '';
+  if (!valid.test(layouts) || !valid.test(deeds) || layouts === deeds) {
+    backendError_('DRIVE_NOT_CONFIGURED', 'Both approved document folders must be configured.');
+  }
+  var folder = DriveApp.getFolderById(deeds), parents = folder.getParents(), child = false;
+  while (parents.hasNext()) if (parents.next().getId() === layouts) child = true;
+  if (!child) backendError_('FOLDER_MISMATCH', 'The approved deeds folder is not inside the approved layout folder.');
+  return [layouts, deeds];
+}
+function assertApprovedDocumentFile_(fileId) {
+  if (!/^[A-Za-z0-9_-]{10,200}$/.test(fileId || '')) {
+    backendError_('DOCUMENT_NOT_ALLOWED', 'Invalid Drive file identifier.');
+  }
+  var folders = allowedDocumentFolders_();
+  var file = DriveApp.getFileById(fileId), parents = file.getParents(), approved = false;
+  if (file.isTrashed()) backendError_('DOCUMENT_NOT_ALLOWED', 'Drive file is unavailable.');
+  while (parents.hasNext()) if (folders.indexOf(parents.next().getId()) >= 0) approved = true;
+  if (!approved) backendError_('DOCUMENT_NOT_ALLOWED', 'Only the designated plot layouts and deeds folders may be accessed.');
+  var sharing = file.getSharingAccess();
+  if (sharing === DriveApp.Access.ANYONE || sharing === DriveApp.Access.ANYONE_WITH_LINK) {
+    backendError_('DOCUMENT_NOT_ALLOWED', 'The file must not be shared publicly.');
+  }
+  return file;
+}
+function assertApprovedLink_(url) {
+  var match = /^https:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]{10,200})\/view(?:\?.*)?$/.exec(url || '');
+  if (!match) backendError_('DOCUMENT_NOT_ALLOWED', 'Only direct links to private files inside the approved folders are accepted.');
+  return assertApprovedDocumentFile_(match[1]);
+}
 function base64url_(bytes) { return Utilities.base64EncodeWebSafe(bytes).replace(/=+$/, ''); }
 function digest_(value) {
   return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, value, Utilities.Charset.UTF_8).map(function(byte) {
@@ -338,6 +376,9 @@ function commit_(config, loaded, next, operation, beforeBatch) {
 function upload_(config, auth) {
   if (!/^[A-Za-z0-9_-]{10,200}$/.test(config.folderId)) backendError_('UPLOAD_NOT_CONFIGURED', 'A private upload folder must be configured.');
   var file = NisargEngine.validateFile(auth.payload.payload);
+  if (allowedDocumentFolders_().indexOf(config.folderId) < 0) {
+    backendError_('UPLOAD_NOT_CONFIGURED', 'The upload folder must be one of the two designated private Drive folders.');
+  }
   var folder = DriveApp.getFolderById(config.folderId);
   var sharing = folder.getSharingAccess();
   if (sharing === DriveApp.Access.ANYONE || sharing === DriveApp.Access.ANYONE_WITH_LINK) backendError_('UPLOAD_NOT_CONFIGURED', 'The upload folder must not be publicly shared.');
@@ -370,7 +411,7 @@ function readFile_(loaded, config, documentId) {
   var record = loaded.snapshot.documents.find(function(item) { return item.id === documentId && !item.archived; });
   if (!record) backendError_('NOT_FOUND', 'Active document association not found.');
   if (!record.fileId) backendError_('FILE_NOT_MANAGED', 'This document is an external HTTPS link.');
-  var file = DriveApp.getFileById(record.fileId);
+  var file = assertApprovedDocumentFile_(record.fileId);
   if (file.isTrashed()) backendError_('NOT_FOUND', 'The attached file is no longer available.');
   if (file.getSize() > 2 * 1024 * 1024) backendError_('FILE_TOO_LARGE', 'The attached file exceeds the download limit.');
   var blob = file.getBlob();
@@ -420,6 +461,12 @@ function executeAuthenticated_(config, auth, outcome) {
         file: { fileId: 'validated_pending_file', url: 'https://drive.google.com/file/d/validated_pending_file/view' }
       });
       options.file = upload_(config, auth);
+    }
+    // Do not accept an arbitrary Drive link just because it is HTTPS.
+    // Every new document link must refer to a file directly inside the
+    // designated layouts folder or its immediate DEEDS subfolder.
+    if (auth.payload.operation === 'document.link') {
+      assertApprovedLink_(auth.payload.payload.url);
     }
     var next = NisargEngine.applyMutation(loaded.snapshot, auth.payload.operation, auth.payload.payload, options);
     var state = commit_(config, loaded, next, {
