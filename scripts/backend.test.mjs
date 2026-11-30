@@ -19,12 +19,12 @@ const generated = await readFile(new URL('../apps-script/Engine.gs', import.meta
 function harness() {
   const data = {
     sheets: [{ id: 10, title: 'Plot Master', maxRows: 1000, columns: 20, values: [] }, { id: 11, title: 'Unrelated notes', maxRows: 1000, columns: 2, values: [['Keep', 'untouched']] }],
-    properties: { SPREADSHEET_ID: 'synthetic_spreadsheet_1234567890', API_SECRET: '0123456789abcdef'.repeat(4), UPLOAD_FOLDER_ID: 'private_folder_1234567890', APP_ENVIRONMENT: 'test', WRITES_ENABLED: 'true' },
+    properties: { SPREADSHEET_ID: 'synthetic_spreadsheet_1234567890', API_SECRET: '0123456789abcdef'.repeat(4), UPLOAD_FOLDER_ID: 'private_folder_1234567890', REFERENCE_FOLDER_ID: 'private_folder_1234567890', DEEDS_FOLDER_ID: 'deeds_folder_1234567890', APP_ENVIRONMENT: 'test', WRITES_ENABLED: 'true' },
     openCount: 0, spreadsheetAppReads: 0, apiMetadataReads: 0, apiValueReads: 0,
     batchCalls: 0, failNextBatch: false, failReadAfterNextBatch: false, failNextApiRead: false,
     staleSpreadsheetApp: false, staleApiAfterNextBatch: false, apiReadSnapshot: null,
     lockBusy: false, locked: false,
-    files: [], fileCreates: 0, driveReads: 0, driveOperations: 0, requests: [],
+    files: [], fileCreates: 0, driveReads: 0, driveOperations: 0, requests: [], cache: new Map(), accessToken: '',
     activeEmail: '', effectiveEmail: '', htmlRenders: 0,
   };
   const copy = value => JSON.parse(JSON.stringify(value));
@@ -50,7 +50,16 @@ function harness() {
   };
   const context = vm.createContext({
     console: { log() {}, error() {} },
-    PropertiesService: { getScriptProperties: () => ({ getProperties: () => ({ ...data.properties }) }) },
+    PropertiesService: { getScriptProperties: () => ({
+      getProperties: () => ({ ...data.properties }),
+      setProperties: values => Object.assign(data.properties, values),
+      deleteProperty: key => { delete data.properties[key]; },
+    }) },
+    CacheService: { getScriptCache: () => ({
+      get: key => data.cache.get(key) || null,
+      put: (key, value) => { data.cache.set(key, String(value)); },
+      remove: key => data.cache.delete(key),
+    }) },
     Session: { getActiveUser: () => ({ getEmail: () => data.activeEmail }), getEffectiveUser: () => ({ getEmail: () => data.effectiveEmail }) },
     HtmlService: { createHtmlOutputFromFile: name => {
       data.htmlRenders++;
@@ -144,13 +153,32 @@ function harness() {
     } } },
     DriveApp: {
       Access: { ANYONE: 'anyone', ANYONE_WITH_LINK: 'link', PRIVATE: 'private' },
-      getFolderById: id => { data.driveOperations++; assert.equal(id, data.properties.UPLOAD_FOLDER_ID); return { getSharingAccess: () => 'private' }; },
+      getFolderById: id => {
+        data.driveOperations++;
+        assert.ok([data.properties.REFERENCE_FOLDER_ID, data.properties.DEEDS_FOLDER_ID].includes(id), 'Outside designated folders');
+        return {
+          getSharingAccess: () => 'private',
+          getParents: () => {
+            const entries = id === data.properties.DEEDS_FOLDER_ID ? [{ getId: () => data.properties.REFERENCE_FOLDER_ID }] : [];
+            let index = 0; return { hasNext: () => index < entries.length, next: () => entries[index++] };
+          },
+        };
+      },
       getFileById: id => {
         data.driveOperations++;
         data.driveReads++;
         const file = data.files.find(item => item.id === id);
         if (!file) throw new Error('No file');
-        return { isTrashed: () => false, getSize: () => file.bytes.length, getBlob: () => blob(file.bytes, file.mimeType, file.name) };
+        return {
+          isTrashed: () => false,
+          getSize: () => file.bytes.length,
+          getBlob: () => blob(file.bytes, file.mimeType, file.name),
+          getSharingAccess: () => file.sharing || 'private',
+          getParents: () => {
+            const entries = (file.parents || []).map(id => ({ getId: () => id }));
+            let index = 0; return { hasNext: () => index < entries.length, next: () => entries[index++] };
+          },
+        };
       },
     },
     Drive: { Files: {
@@ -187,9 +215,14 @@ function harness() {
     data.properties.INTERNAL_APP_ENABLED = 'true';
     data.properties.INTERNAL_OWNER_EMAIL = 'owner@example.test';
     data.activeEmail = 'owner@example.test'; data.effectiveEmail = 'owner@example.test';
+    data.properties.APP_PASSWORD_SALT = 'test_salt_0123456789abcdef0123456789abcdef';
+    data.properties.APP_PASSWORD_HASH = createHash('sha256').update(data.properties.APP_PASSWORD_SALT + ':' + 'synthetic-test-password', 'utf8').digest('hex');
+    const response = context.nisargInternalUnlock('synthetic-test-password');
+    assert.equal(response.ok, true);
+    data.accessToken = response.accessToken;
   }
   const target = () => ({ spreadsheetId: data.properties.SPREADSHEET_ID, environment: data.properties.APP_ENVIRONMENT });
-  const rpc = input => copy(context.nisargInternalRequest(input));
+  const rpc = input => copy(context.nisargInternalRequest({ ...input, accessToken: data.accessToken }));
   return { data, context, signed, call, read, mutate, rpc, enableInternal, target, snapshot: () => copy(data.sheets) };
 }
 
@@ -574,7 +607,7 @@ test('owner RPC reuses private uploads and validates active-file bytes before re
 
 test('the HTML RPC surface exposes only guarded entry points and the manifest requests verified email identity', async () => {
   const publicFunctions = [...source.matchAll(/^function ([A-Za-z0-9_]+)\(/gm)].map(match => match[1]).filter(name => !name.endsWith('_')).sort();
-  assert.deepEqual(publicFunctions, ['backendHealth', 'doGet', 'doPost', 'nisargInternalRequest', 'setupBackend']);
+  assert.deepEqual(publicFunctions, ['backendHealth', 'doGet', 'doPost', 'nisargInternalRequest', 'nisargInternalUnlock', 'nisargProvisionAppPassword', 'setupBackend']);
   const manifest = JSON.parse(await readFile(new URL('../apps-script/appsscript.json', import.meta.url), 'utf8'));
   assert.ok(manifest.oauthScopes.includes('https://www.googleapis.com/auth/userinfo.email'));
 });
@@ -903,12 +936,44 @@ test('private uploads reuse the file after a failed association and enforce acti
   assert.equal(app.data.files.length, 1);
 });
 
+
+test('new workspace lock protects data and cannot be bypassed by a caller-selected token', () => {
+  const app = harness();
+  app.context.setupBackend();
+  app.enableInternal();
+  const before = app.data.apiMetadataReads;
+  assert.equal(app.context.nisargInternalRequest({ action: 'readState' }).code, 'APP_LOCKED');
+  assert.equal(app.context.nisargInternalRequest({ action: 'readState', accessToken: 'x'.repeat(64) }).code, 'APP_LOCKED');
+  assert.equal(app.data.apiMetadataReads, before);
+  assert.equal(app.context.nisargInternalUnlock('not-the-password').code, 'INVALID_PASSWORD');
+  assert.equal(app.rpc({ action: 'readState' }).ok, true);
+});
+
+test('Drive links outside the two designated folders are rejected before a save', () => {
+  const app = harness(); app.context.setupBackend();
+  const outsider = 'outside_drive_file_1234567890';
+  const publicFile = 'public_drive_file_1234567890';
+  const privateFile = 'private_drive_file_1234567890';
+  app.data.files.push({ id: outsider, name: 'outside.pdf', bytes: [37,80,68,70,45], mimeType: 'application/pdf', parents: ['outside_folder_1234567890'] });
+  app.data.files.push({ id: publicFile, name: 'public.pdf', bytes: [37,80,68,70,45], mimeType: 'application/pdf', parents: [app.data.properties.DEEDS_FOLDER_ID], sharing: 'anyone' });
+  app.data.files.push({ id: privateFile, name: 'private.pdf', bytes: [37,80,68,70,45], mimeType: 'application/pdf', parents: [app.data.properties.DEEDS_FOLDER_ID] });
+  const save = id => app.mutate('document.link', { id: 'test-' + id, plotNo: 1, name: 'Deed', url: 'https://drive.google.com/file/d/' + id + '/view', kind: 'document' });
+  assert.equal(save(outsider).code, 'DOCUMENT_NOT_ALLOWED');
+  assert.equal(save(publicFile).code, 'DOCUMENT_NOT_ALLOWED');
+  assert.equal(save(privateFile).ok, true);
+});
+
 test('new map association archives only the prior association and never deletes files', () => {
   const app = harness(); app.context.setupBackend();
-  assert.equal(app.mutate('document.link', { id: 'map-1', plotNo: 1, name: 'First map', url: 'https://example.com/map1.png', kind: 'map' }).ok, true);
-  assert.equal(app.mutate('document.link', { id: 'map-2', plotNo: 1, name: 'Second map', url: 'https://example.com/map2.png', kind: 'map' }).ok, true);
+  const map1 = 'test_drive_map_1_1234567890';
+  const map2 = 'test_drive_map_2_1234567890';
+  for (const id of [map1, map2]) app.data.files.push({ id, bytes: [137,80,78,71,13,10,26,10], mimeType: 'image/png', name: 'map.png', parents: [app.data.properties.REFERENCE_FOLDER_ID] });
+  const link1 = 'https://drive.google.com/file/d/' + map1 + '/view';
+  const link2 = 'https://drive.google.com/file/d/' + map2 + '/view';
+  assert.equal(app.mutate('document.link', { id: 'map-1', plotNo: 1, name: 'First map', url: link1, kind: 'map' }).ok, true);
+  assert.equal(app.mutate('document.link', { id: 'map-2', plotNo: 1, name: 'Second map', url: link2, kind: 'map' }).ok, true);
   const plot = app.read().plots[0];
-  assert.equal(plot.plotMapUrl, 'https://example.com/map2.png');
+  assert.equal(plot.plotMapUrl, link2);
   assert.equal(plot.client.documents.length, 1);
   assert.equal(app.call({ action: 'readFile', documentId: 'map-2' }).code, 'FILE_NOT_MANAGED');
 });
