@@ -103,7 +103,10 @@ function nisargImportHistoricalReceiptsFromStaging() {
       }
     });
     var eleven = snapshot.plots.find(function(row) { return row[0] === 11; });
-    var flag = 'Excel review: additional cash row 142 dated 22 May 2026, Rs 5,00,000 remains UNPOSTED as instructed; edit only after reconciliation.';
+    var flaggedEntry = sourceRows.find(function(row) { return row[6] === 'DO NOT POST - REVIEW'; });
+    var flag = 'Excel review: cash entry at original row ' + String(flaggedEntry[7]) +
+      ' dated ' + String(flaggedEntry[3]) + ', amount Rs ' + String(flaggedEntry[5]) +
+      ', remains UNPOSTED as instructed. The owner may edit/reconcile this later.';
     if (eleven[19].indexOf(flag) < 0) eleven[19] = [eleven[19], flag].filter(Boolean).join('\n');
     // Import the separate Plot 11 payout (not buyer-receipt) ledger.
     var payoutTable = Sheets.Spreadsheets.Values.get(config.spreadsheetId,
@@ -131,31 +134,35 @@ function nisargImportHistoricalReceiptsFromStaging() {
       payoutCount++;
     });
     if (payoutCount !== 12) backendError_('IMPORT_REVIEW', 'Expected 12 payout entries, including secondary entries.');
-    snapshot.plotDetails.find(function(d) { return d.plotNo === 11; }).payoutSubLedger =
-      { title: 'PAID TO SANJAY NALAWADE AGAINST PLOT 11' };
-
-    // Grouped buyer references are stored as SEPARATE reconciliation metadata.
-    // These are not dated primary payments and do not affect Nisarg receipts.
-    var resale = NisargEngine.validatePayload('ledger.configure', {
-      plotNo: 16, resaleData: {
-        buyer: 'HEMANT SHAH', total: 7250000, rate: 2097,
-        jointAccountCheque: 2250000, dmbCash: 5000000,
-        summaryNote: 'Historical resale of Plot 16. Source Excel buyer block 150-160 combines multiple plots; receipt dates are not allocated without confirmation.'
-      }
+    // Buyer names and financial allocations remain in the PRIVATE staging
+    // spreadsheet, never in public GitHub source. Validate all three ledgers.
+    var privateConfigs = Sheets.Spreadsheets.Values.get(config.spreadsheetId,
+      "'Special Ledgers'!A1:D12", { valueRenderOption: 'UNFORMATTED_VALUE' }).values || [];
+    var configHeader = ['Plot No','Configuration key','JSON payload','Review status'];
+    if (!privateConfigs.length || configHeader.some(function(h,i) { return privateConfigs[0][i] !== h; })) {
+      backendError_('IMPORT_SCHEMA', 'The private Special Ledgers source is missing or its headers were changed.');
+    }
+    var configured = Object.create(null), configuredCount = 0;
+    privateConfigs.slice(1).filter(function(row) { return row[0]; }).forEach(function(row) {
+      var plotNo = Number(row[0]), key = String(row[1]);
+      var acceptable = (plotNo === 11 && key === 'payoutSubLedger') ||
+        (plotNo === 16 && key === 'resaleData') ||
+        (plotNo === 29 && key === 'avinyaCrossAccount');
+      if (!acceptable || configured[key]) backendError_('IMPORT_SCHEMA', 'A special ledger is unexpected or duplicated.');
+      var privatePayload;
+      try { privatePayload = JSON.parse(String(row[2])); }
+      catch (_) { backendError_('IMPORT_SCHEMA', 'A private ledger payload is not valid JSON.'); }
+      var submitted = { plotNo: plotNo };
+      submitted[key] = privatePayload;
+      var normalized = NisargEngine.validatePayload('ledger.configure', submitted);
+      var detail = snapshot.plotDetails.find(function(d) { return d.plotNo === plotNo; });
+      if (!detail) backendError_('IMPORT_SCHEMA', 'A special ledger refers to an unknown plot.');
+      detail[key] = normalized[key];
+      detail.updatedAt = now; detail.updatedBy = actor;
+      configured[key] = true;
+      configuredCount++;
     });
-    snapshot.plotDetails.find(function(d) { return d.plotNo === 16; }).resaleData = resale.resaleData;
-
-    var cross = NisargEngine.validatePayload('ledger.configure', {
-      plotNo: 29, avinyaCrossAccount: {
-        note: 'Nisarg Villas Plot 29 and Avinya Phase I Plot 2 combined balance according to uploaded Excel. This does not add primary receipts.',
-        rows: [
-          { id: 'cross-nisarg-29', project: 'Nisarg Villas Plot 29', chqBal: 0, cashBal: 1425000, totalBal: 1425000 },
-          { id: 'cross-avinya-2', project: 'Avinya Phase I Plot 2', chqBal: 3000000, cashBal: 3650000, totalBal: 6650000 },
-          { id: 'cross-combined', project: 'Combined total balance', chqBal: 3000000, cashBal: 5075000, totalBal: 8075000, isTotal: true }
-        ]
-      }
-    });
-    snapshot.plotDetails.find(function(d) { return d.plotNo === 29; }).avinyaCrossAccount = cross.avinyaCrossAccount;
+    if (configuredCount !== 3) backendError_('IMPORT_REVIEW', 'Exactly three private special ledger configurations are required.');
 
     var sharedNote = 'Latest Excel 2026-11-30: dates in this shared buyer schedule are not attributed to individual plots. Existing plot summary/opening balances remain authoritative; edit allocations when evidence is available.';
     [16,18,20,23,24,29].forEach(function(number) {
