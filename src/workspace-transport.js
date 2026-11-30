@@ -2,6 +2,26 @@
 // The HTTP adapter remains available to the separately built hosted application.
 export const INTERNAL_APP = typeof __NISARG_INTERNAL_APP__ !== 'undefined' && __NISARG_INTERNAL_APP__ === true;
 export const MAX_MANAGED_FILE_BYTES = 2 * 1024 * 1024;
+// Unlock token lives only in JS memory, never in localStorage, GitHub or URL.
+let internalAccessToken = '';
+export const hasWorkspaceUnlock = () => Boolean(internalAccessToken);
+export function lockWorkspace() { internalAccessToken = ''; }
+export function unlockWorkspace(password, { getBridge = () => globalThis.google?.script?.run } = {}) {
+  if (!INTERNAL_APP) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    try {
+      const bridge = getBridge();
+      if (!bridge || typeof bridge.withSuccessHandler !== 'function') throw failure('INTERNAL_BRIDGE_UNAVAILABLE', 'Open the internal Google app link.');
+      bridge.withSuccessHandler(result => {
+        if (result?.ok !== true || !/^[A-Za-z0-9_-]{32,128}$/.test(result.accessToken || '')) {
+          reject(failure(result?.code || 'APP_LOCKED', result?.error || 'The workspace was not unlocked.')); return;
+        }
+        internalAccessToken = result.accessToken;
+        resolve(true);
+      }).withFailureHandler(() => reject(failure('INTERNAL_RPC_FAILURE', 'Google could not check the password.'))).nisargInternalUnlock(password);
+    } catch (error) { reject(error); }
+  });
+}
 const FILE_TYPES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
 const DOCUMENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -89,7 +109,8 @@ export function createWorkspaceTransport({ internal = INTERNAL_APP, getBridge = 
           .withSuccessHandler(value => finish(resolve, value))
           .withFailureHandler(() => finish(reject, failure('INTERNAL_RPC_FAILURE', 'Google could not acknowledge the request. If you were saving, recover the original pending save before trying another change.')));
         if (typeof runner?.nisargInternalRequest !== 'function') throw failure('INTERNAL_BRIDGE_UNAVAILABLE', 'The internal app connection is unavailable. Reload its Google Apps Script page.');
-        runner.nisargInternalRequest(input);
+        if (!internalAccessToken) throw failure('APP_LOCKED', 'Unlock this workspace first.');
+        runner.nisargInternalRequest({ ...input, accessToken: internalAccessToken });
       } catch (error) {
         // An exception thrown by the bridge is a transport outcome, even if
         // it happens to carry fields resembling a backend rejection.
