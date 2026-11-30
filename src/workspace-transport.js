@@ -109,8 +109,8 @@ export function createWorkspaceTransport({ internal = INTERNAL_APP, getBridge = 
           .withSuccessHandler(value => finish(resolve, value))
           .withFailureHandler(() => finish(reject, failure('INTERNAL_RPC_FAILURE', 'Google could not acknowledge the request. If you were saving, recover the original pending save before trying another change.')));
         if (typeof runner?.nisargInternalRequest !== 'function') throw failure('INTERNAL_BRIDGE_UNAVAILABLE', 'The internal app connection is unavailable. Reload its Google Apps Script page.');
-        if (!internalAccessToken) throw failure('APP_LOCKED', 'Unlock this workspace first.');
-        runner.nisargInternalRequest({ ...input, accessToken: internalAccessToken });
+        if (INTERNAL_APP && !internalAccessToken) throw failure('APP_LOCKED', 'Unlock this workspace first.');
+        runner.nisargInternalRequest(INTERNAL_APP ? { ...input, accessToken: internalAccessToken } : input);
       } catch (error) {
         // An exception thrown by the bridge is a transport outcome, even if
         // it happens to carry fields resembling a backend rejection.
