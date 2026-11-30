@@ -1,0 +1,68 @@
+#nisarg-villas-root .ops-fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+#nisarg-villas-root .ops-actions, #nisarg-villas-root .ops-row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#nisarg-villas-root .ops-row-actions { flex-wrap: nowrap; }
+#nisarg-villas-root .ops-row-actions .button { min-height: 34px; padding: 6px 9px; font-size: 12px; }
+#nisarg-villas-root .ops-toolbar { flex-wrap: wrap; padding-top: 7px; }
+#nisarg-villas-root .ops-toolbar .toolbar-actions { flex-wrap: wrap; }
+#nisarg-villas-root .ops-toolbar .filter-select { max-width: 225px; }
+#nisarg-villas-root .ops-toolbar .search-field { flex: 1 1 260px; }
+#nisarg-villas-root .ops-filter-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 24px 16px; color: var(--nv-muted); font-size: 12px; flex-wrap: wrap; }
+#nisarg-villas-root .ops-check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+#nisarg-villas-root .ops-check input { accent-color: var(--nv-green); width: 16px; height: 16px; }
+#nisarg-villas-root .ops-follow-up { display: inline-block; font-size: 12px; line-height: 1.5; white-space: nowrap; }
+#nisarg-villas-root .ops-overdue { color: var(--nv-red); font-weight: 600; }
+#nisarg-villas-root .ops-due { color: var(--nv-amber); font-weight: 600; }
+#nisarg-villas-root .ops-long-text { white-space: pre-wrap; max-width: 320px; overflow-wrap: anywhere; }
+#nisarg-villas-root .ops-enquiry-table td { vertical-align: top; }
+#nisarg-villas-root .ops-enquiry-table td:first-child { min-width: 185px; }
+#nisarg-villas-root .ops-status-new { background: var(--nv-blue-soft); color: var(--nv-blue); }
+#nisarg-villas-root .ops-status-contacted, #nisarg-villas-root .ops-status-visit { background: var(--nv-green-soft); color: var(--nv-green); }
+#nisarg-villas-root .ops-status-negotiation { background: var(--nv-amber-soft); color: var(--nv-amber); }
+#nisarg-villas-root .ops-status-booked { background: #dceade; color: #275e36; }
+#nisarg-villas-root .ops-status-closed { background: var(--nv-surface-soft); color: var(--nv-muted); }
+#nisarg-villas-root .ops-secondary-badge { display: block; width: max-content; margin-top: 7px; border: 1px solid var(--nv-border); border-radius: 4px; padding: 2px 5px; font-size: 10px; font-weight: 500; color: var(--nv-muted); background: var(--nv-surface-soft); }
+#nisarg-villas-root .ops-archived-row { background: var(--nv-surface-soft); }
+#nisarg-villas-root .ops-void-row { color: var(--nv-muted); background: var(--nv-surface-soft); }
+#nisarg-villas-root .ops-void-row .money { text-decoration: line-through; text-decoration-thickness: 1px; }
+#nisarg-villas-root .ops-panel-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px; }
+#nisarg-villas-root .ops-notice { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#nisarg-villas-root .ops-date-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; padding: 0 24px 18px; }
+#nisarg-villas-root .ops-date-filters > label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--nv-muted); min-width: 150px; max-width: 190px; }
+#nisarg-villas-root .ops-date-filters > .text-muted { margin-left: auto; padding-bottom: 10px; font-size: 12px; }
+#nisarg-villas-root .ops-inline-error { margin: 0 24px 14px; color: var(--nv-red); font-size: 13px; }
+#nisarg-villas-root .ops-particulars { min-width: 200px; max-width: 380px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#nisarg-villas-root .ops-entry-explanation { display: flex; align-items: center; font-size: 13px; line-height: 1.6; padding-top: 10px; }
+#nisarg-villas-root .ops-ledger-table td { vertical-align: top; }
+#nisarg-villas-root .ops-receipt-basis { margin: 0; padding: 15px 24px; border-top: 1px solid var(--nv-border); color: var(--nv-muted); font-size: 12px; line-height: 1.7; }
+#nisarg-villas-root .ops-ledger-totals { padding: 0 24px 18px; display: flex; flex-wrap: wrap; gap: 12px 26px; }
+#nisarg-villas-root .ops-ledger-totals > div { display: grid; gap: 4px; font-size: 13px; }
+#nisarg-villas-root .ops-ledger-totals > div > span:first-child { color: var(--nv-muted); font-size: 11px; }
+#nisarg-villas-root .ops-report-note { color: var(--nv-muted); font-size: 13px; line-height: 1.65; margin: 0; }
+#nisarg-villas-root .ops-archived-card { border-style: dashed; }
+#nisarg-villas-root .ops-archived-card .plot-card-top { flex-wrap: wrap; }
+#nisarg-villas-root .ops-draft-review { border: 1px solid #d9c48e; background: var(--nv-amber-soft); padding: 16px; border-radius: 8px; margin-bottom: 20px; font-size: 13px; line-height: 1.6; }
+#nisarg-villas-root .ops-draft-review h3 { font-size: 15px; margin: 0 0 6px; }
+#nisarg-villas-root .ops-draft-review p { margin-bottom: 12px; }
+#nisarg-villas-root .ops-draft-review dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 12px 0 16px; }
+#nisarg-villas-root .ops-draft-review dt { color: var(--nv-muted); text-transform: capitalize; font-size: 11px; }
+#nisarg-villas-root .ops-draft-review dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 780px) {
+  #nisarg-villas-root .ops-view .panel-header { flex-wrap: wrap; gap: 14px; }
+  #nisarg-villas-root .ops-filter-summary, #nisarg-villas-root .ops-date-filters, #nisarg-villas-root .ops-ledger-totals { padding-left: 18px; padding-right: 18px; }
+  #nisarg-villas-root .ops-receipt-basis { padding-left: 18px; padding-right: 18px; }
+  #nisarg-villas-root .ops-toolbar .toolbar-actions { width: 100%; justify-content: flex-start; }
+}
+@media (max-width: 560px) {
+  #nisarg-villas-root .ops-actions { width: 100%; }
+  #nisarg-villas-root .ops-actions .button { flex: 1; }
+  #nisarg-villas-root .ops-filter-summary, #nisarg-villas-root .ops-date-filters, #nisarg-villas-root .ops-ledger-totals { padding-left: 15px; padding-right: 15px; }
+  #nisarg-villas-root .ops-toolbar .filter-select { max-width: none; flex: 1 1 135px; width: auto; }
+  #nisarg-villas-root .ops-date-filters > label { flex: 1; min-width: 125px; max-width: none; }
+  #nisarg-villas-root .ops-date-filters > .text-muted { width: 100%; margin-left: 0; padding-bottom: 0; }
+  #nisarg-villas-root .ops-receipt-basis { padding-left: 15px; padding-right: 15px; }
+  #nisarg-villas-root .ops-entry-explanation { padding-top: 0; }
+}
+@media print {
+  #nisarg-villas-root .ops-actions, #nisarg-villas-root .ops-row-actions, #nisarg-villas-root .ops-filter-summary, #nisarg-villas-root .ops-date-filters { display: none !important; }
+  #nisarg-villas-root .ops-long-text, #nisarg-villas-root .ops-particulars { max-width: none; min-width: 0; }
+}
