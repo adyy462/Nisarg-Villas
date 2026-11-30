@@ -98,24 +98,17 @@ The owner-only migration helper is `apps-script/HistoricalImport.gs`. **The help
 
 ## Original Google Drive plot drawings and deeds
 
-The user-designated allowed Drive folders have been verified:
+The user-designated folders are **Villa Plots Layouts** (direct plot diagram PNGs) and its direct-child **DEEDS** folder (sale deed PDFs). Their real Drive IDs, file IDs, buyer names and other private identifiers must be entered in the existing Google Apps Script project's **private Script Properties**, not in this public repository.
 
-- `REFERENCE_FOLDER_ID`: `1j---eVWj3O5c4a-FirCiSrXtWFBrpqRZ` — **Villa Plots Layouts**. Individual plot drawings are direct files in this folder.
-- `DEEDS_FOLDER_ID`: `1nAkJkG-EEGAiVr6gAA_GPZ0PcGL5ZqLI` — **DEEDS**, verified as a direct child of Villa Plots Layouts. Five sale-deed PDFs are direct children of this folder.
+- `REFERENCE_FOLDER_ID` = the approved Villa Plots Layouts folder ID.
+- `DEEDS_FOLDER_ID` = the approved direct-child DEEDS folder ID.
+- `DEEDS_PLOT_OVERRIDES_JSON` = owner-reviewed JSON mapping for filenames that do not state their plot number. The owner has confirmed one buyer-named deed maps to Plot 8; store its actual file ID only in this private configuration.
 
-The approved indexer `nisargIndexExistingPlotDocuments` scans **only** direct image files in the first folder and direct PDFs in the second folder. It checks the exact folder-parent relationship before saving. It does not recursively scan Drive, search all files, expose outside files, or change sharing permissions. A public-file sharing configuration halts indexing.
+The import helper `nisargIndexExistingPlotDocuments` scans only direct files inside those two folders, validates the parent-child relationship, does not change sharing permissions, and refuses public files. A joint sale deed may be associated with two plots when its filename explicitly identifies both. The source review contains four deeds with plot-number filenames and one owner-confirmed Plot 8 deed.
 
-Verified deed associations from actual filenames:
+The server's `document.link`, `readFile_` and upload operations must also apply the same allowlist. A document URL outside the two folders is rejected. Files exceeding the app's 2 MiB managed-file transfer limit remain private Google Drive links and require the user's normal Drive permissions.
 
-- `Plot_No_22_Sale_Deed_DRAFT FINAL.pdf` -> Plot **22**.
-- `Sale Deed - Plot No 23 & 24.pdf` -> **both** Plots **23 and 24**; one private file may have two plot associations.
-- `Plot no 15 - Anupama Manvendra Vairat.pdf` -> Plot **15**.
-- `Plot No 18.pdf` -> Plot **18**.
-- `Dr. Pradyumna Vairat sale deed docs.pdf` -> **confirmed by the owner as Plot 8**: the filename has no plot number, so enter a private `DEEDS_PLOT_OVERRIDES_JSON` Script Property that maps this file ID to `[8]` before indexing. Do not hard-code the buyer name, file ID, or private association in public source. The Plot Master shows Dr Pradyumna Vairat in Plot 8, but do not infer a legal document association from a person-name match without approval. Once verified, configure `DEEDS_PLOT_OVERRIDES_JSON` in private Script Properties as a file-ID-to-plot-array mapping.
-
-**Important:** These folder limits are explicitly enforced for the indexing helper; they do **not** themselves narrow OAuth scopes. Before deploying to other users, also review all existing document-upload and file-read functions in the current live Apps Script. Enforce server-side folder allowlisting for all document access, move the configured upload destination inside the designated folder, and confirm the existing app cannot open documents outside those paths. Do not replace live `Code.gs` without comparing its latest editor version to the proposed source.
-
-The app's managed-file reader currently supports files up to 2 MiB. Larger legal deed PDFs must be opened by a Drive link with appropriate Google permissions, not inlined in the app until a separate safe large-file preview is implemented. Do not set the deeds folder to "Anyone with the link". Keep original files in Drive; store only references in `App Documents`.
+**OAuth scope caveat:** Server-side allowlisting prevents this app from handling other Drive items, but the current Apps Script OAuth scope itself may grant broader Drive access. Verify and restrict the script's Google authorization separately if strict credential-level restriction is required. Do not install a GitHub revision into the live script project until the current editor source has been reviewed and compared.
 
 ## Additional password gate and staff access
 
