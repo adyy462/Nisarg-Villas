@@ -1,0 +1,44 @@
+name: Verify internal Apps Script app
+on:
+  push:
+    branches:
+      - feat/google-internal-app
+  pull_request:
+    branches:
+      - main
+    paths:
+      - src/**
+      - backend/**
+      - apps-script/**
+      - scripts/**
+      - package.json
+      - package-lock.json
+      - vite.google.config.js
+      - .github/workflows/internal-app-check.yml
+jobs:
+  build-and-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install exact locked dependencies
+        run: npm ci
+      - name: Validate data, API, backend, transport, and pending-save recovery
+        run: npm run check
+      - name: Generate Apps Script backend from tested engine
+        run: npm run build:backend
+      - name: Build self-contained Google HTML app
+        run: npm run build:google
+      - name: Verify HTML security and release constraints
+        run: |
+          node --input-type=module -e "import{readFileSync}from'node:fs';import assert from'node:assert/strict';const h=readFileSync('apps-script/Index.html','utf8');assert(h.includes('Nisarg Resort'));assert(h.includes('data:image/png;base64,'));assert(!h.includes('3344@nisarg'));assert(!h.includes('https://docs.google.com/spreadsheets/d/1-FHFV'));console.log('Google HTML branding and secret checks passed.')"
+          git diff --exit-code -- apps-script/Engine.gs
+      - name: Check Apps Script installability
+        run: |
+          node --check apps-script/Code.gs
+          node --check apps-script/HistoricalImport.gs
