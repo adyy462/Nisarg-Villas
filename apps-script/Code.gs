@@ -105,11 +105,15 @@ function internalOwner_(properties, allowDisabled) {
   if (!allowDisabled && properties.INTERNAL_APP_ENABLED !== 'true') backendError_('INTERNAL_APP_DISABLED', 'The internal Google application is not enabled.');
   var owner = String(properties.INTERNAL_OWNER_EMAIL || '').trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(owner) || owner.length > 254) backendError_('NOT_CONFIGURED', 'The internal application owner is not configured.');
-  // Execute-as-owner makes the effective user the owner for every visitor.
-  // The independently identified active user must also be that same owner.
+  // The authenticated identity must be the execution identity, not an
+  // arbitrary visitor impersonated by an execute-as-owner deployment.
+  // Staff use a versioned "execute as user accessing" web-app deployment.
   var active = String(Session.getActiveUser().getEmail() || '').trim().toLowerCase();
   var effective = String(Session.getEffectiveUser().getEmail() || '').trim().toLowerCase();
-  if (!active || !effective || active !== owner || effective !== owner) backendError_('AUTH_REQUIRED', 'Sign in as the authorized internal application owner.');
+  var allowed = String(properties.INTERNAL_ALLOWED_EMAILS || '').split(',').map(function(x) { return x.trim().toLowerCase(); }).filter(Boolean);
+  if (!active || !effective || active !== effective || (active !== owner && allowed.indexOf(active) === -1)) {
+    backendError_('AUTH_REQUIRED', 'Sign in with a Google account authorized for this internal workspace.');
+  }
   return { type: 'google-user', email: active, deployment: 'apps-script-internal' };
 }
 function guardEditorEntry_() {
@@ -450,14 +454,73 @@ function doPost(event) {
   try { return jsonOutput_(handleSignedRequest_(event, outcome)); }
   catch (error) { return jsonOutput_(requestError_(error, outcome)); }
 }
-/** The only business RPC exposed to the owner-only HtmlService application. */
+/** One-time owner-only setup: place a fresh password in the temporary
+ * APP_INITIAL_PASSWORD Script Property, run this function, and verify that
+ * the temporary property has been deleted. Never commit passwords to GitHub. */
+function nisargProvisionAppPassword() {
+  var props = PropertiesService.getScriptProperties();
+  var settings = props.getProperties();
+  var actor = internalOwner_(settings, true);
+  var owner = String(settings.INTERNAL_OWNER_EMAIL || '').trim().toLowerCase();
+  if (actor.email !== owner) backendError_('AUTH_REQUIRED', 'Only the project owner can set the workspace password.');
+  var password = settings.APP_INITIAL_PASSWORD;
+  if (typeof password !== 'string' || password.length < 10 || password.length > 128) {
+    backendError_('PASSWORD_INVALID', 'Set APP_INITIAL_PASSWORD to a password of 10-128 characters first.');
+  }
+  var salt = Utilities.getUuid() + Utilities.getUuid();
+  props.setProperties({
+    APP_PASSWORD_SALT: salt,
+    APP_PASSWORD_HASH: digest_(salt + ':' + password)
+  }, false);
+  props.deleteProperty('APP_INITIAL_PASSWORD');
+  console.log('App password verifier installed; temporary password property deleted.');
+  return { ok: true };
+}
+
+function nisargVerifyUnlock_(email, token) {
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(token || '')) backendError_('APP_LOCKED', 'Unlock the workspace first.');
+  var key = 'nv-access-' + digest_(email + ':' + token);
+  if (CacheService.getScriptCache().get(key) !== 'unlocked') backendError_('APP_LOCKED', 'The app was locked or the session expired. Unlock again.');
+  // Sliding window; only the server, never the client, extends the session.
+  CacheService.getScriptCache().put(key, 'unlocked', 1800);
+}
+
+function nisargInternalUnlock(password) {
+  try {
+    var actor = internalOwner_(), props = PropertiesService.getScriptProperties().getProperties();
+    var salt = props.APP_PASSWORD_SALT || '', expected = props.APP_PASSWORD_HASH || '';
+    if (!/^[A-Za-z0-9_-]{32,100}$/.test(salt) || !/^[a-f0-9]{64}$/.test(expected)) {
+      backendError_('PASSWORD_NOT_CONFIGURED', 'App password protection has not been initialized by the owner.');
+    }
+    if (typeof password !== 'string' || password.length < 1 || password.length > 128) backendError_('INVALID_PASSWORD', 'Enter the workspace password.');
+    var cache = CacheService.getScriptCache(), attemptsKey = 'nv-fails-' + digest_(actor.email);
+    var attempts = Number(cache.get(attemptsKey) || '0');
+    if (attempts >= 6) backendError_('TOO_MANY_ATTEMPTS', 'Too many attempts. Try again after 15 minutes.');
+    if (!equalSignature_(digest_(salt + ':' + password), expected)) {
+      cache.put(attemptsKey, String(attempts + 1), 900);
+      backendError_('INVALID_PASSWORD', 'Incorrect workspace password.');
+    }
+    cache.remove(attemptsKey);
+    var token = Utilities.getUuid().replace(/-/g,'') + Utilities.getUuid().replace(/-/g,'');
+    cache.put('nv-access-' + digest_(actor.email + ':' + token), 'unlocked', 1800);
+    return { ok: true, accessToken: token, expiresInSeconds: 1800 };
+  } catch (error) { return requestError_(error, {}); }
+}
+
+/** Business RPC requires both verified Google identity and a short-lived unlock token. */
 function nisargInternalRequest(input) {
   var outcome = {};
   try {
     var properties = PropertiesService.getScriptProperties().getProperties();
     var actor = internalOwner_(properties, false);
+    if (!input || typeof input !== 'object' || typeof input.accessToken !== 'string') {
+      backendError_('APP_LOCKED', 'Unlock this workspace before requesting data.');
+    }
+    nisargVerifyUnlock_(actor.email, input.accessToken);
+    var clean = Object.assign({}, input);
+    delete clean.accessToken;
     var config = config_(false, properties);
-    var auth = authenticateInternal_(input, config, actor);
+    var auth = authenticateInternal_(clean, config, actor);
     return executeAuthenticated_(config, auth, outcome);
   }
   catch (error) { return requestError_(error, outcome); }
