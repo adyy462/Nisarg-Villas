@@ -190,69 +190,139 @@ function nisargImportHistoricalReceiptsFromStaging() {
  * containing "Plot N" and "deed" / "agreement". Ambiguous files are skipped.
  * Set REFERENCE_FOLDER_ID in Script Properties; do NOT public-share files.
  */
+
+/** Strictly parse plot numbers explicitly present in one deed filename.
+ * Ambiguous buyer-only filenames require a private, owner-reviewed override. */
+function nisargPlotNosFromDeedName_(name) {
+  var normalized = String(name).replace(/_/g, ' ').replace(/\.pdf$/i, '');
+  var matches = normalized.matchAll(/\bPlot(?:\s*No\.?)?\s*(\d{1,3})\b/gi);
+  var numbers = [];
+  for (var m of matches) {
+    var n = Number(m[1]);
+    if (n > 0 && numbers.indexOf(n) < 0) numbers.push(n);
+  }
+  // A jointly executed document can refer to two plots: "Plot 23 & 24".
+  var andNumber = normalized.match(/\bPlot(?:\s*No\.?)?\s*\d{1,3}\s*(?:&|and)\s*(\d{1,3})\b/i);
+  if (andNumber && numbers.indexOf(Number(andNumber[1])) < 0) numbers.push(Number(andNumber[1]));
+  return numbers;
+}
+
+/** Owner-operated, additive import of existing diagrams and deed PDFs.
+ * Only files immediately in these TWO whitelisted folders are inspected:
+ *  - REFERENCE_FOLDER_ID: parent Villa Plots Layouts folder (images)
+ *  - DEEDS_FOLDER_ID: direct-child DEEDS folder (PDFs)
+ * The routine performs no broad Drive search or recursive traversal.
+ */
 function nisargIndexExistingPlotDocuments() {
   var properties = guardEditorEntry_(), config = config_(false, properties);
-  var folderId = properties.REFERENCE_FOLDER_ID;
-  if (!/^[A-Za-z0-9_-]{10,200}$/.test(folderId || '')) backendError_('NOT_CONFIGURED', 'Set REFERENCE_FOLDER_ID first.');
+  var layoutsId = properties.REFERENCE_FOLDER_ID;
+  var deedsId = properties.DEEDS_FOLDER_ID;
+  var fileIdRule = /^[A-Za-z0-9_-]{10,200}$/;
+  if (!fileIdRule.test(layoutsId || '') || !fileIdRule.test(deedsId || '') || layoutsId === deedsId) {
+    backendError_('NOT_CONFIGURED', 'Set distinct REFERENCE_FOLDER_ID and DEEDS_FOLDER_ID to the verified private folders.');
+  }
   if (!config.write) backendError_('WRITES_DISABLED', 'The workbook is not enabled for saving.');
+  var overrides = {};
+  if (properties.DEEDS_PLOT_OVERRIDES_JSON) {
+    try { overrides = JSON.parse(properties.DEEDS_PLOT_OVERRIDES_JSON); }
+    catch (_) { backendError_('INVALID_CONFIG', 'The private deed mapping is not valid JSON.'); }
+    if (!overrides || Array.isArray(overrides) || typeof overrides !== 'object') {
+      backendError_('INVALID_CONFIG', 'The deed mapping must be an object of file IDs to plot-number lists.');
+    }
+    Object.keys(overrides).forEach(function(fileId) {
+      if (!fileIdRule.test(fileId) || !Array.isArray(overrides[fileId]) || !overrides[fileId].length ||
+          overrides[fileId].some(function(n) { return !Number.isSafeInteger(n) || n < 1 || n > 999; })) {
+        backendError_('INVALID_CONFIG', 'A private deed mapping is invalid.');
+      }
+    });
+  }
   return withLock_(function() {
     var loaded = load_(config, false), snapshot = JSON.parse(JSON.stringify(loaded.snapshot));
-    var folder = DriveApp.getFolderById(folderId), files = folder.getFiles(), candidates = [];
-    while (files.hasNext()) {
-      var file = files.next(), name = file.getName(), m;
-      if ((m = /^Plot\s*#?\s*(\d{1,2})\.(png|jpg|jpeg|webp)$/i.exec(name))) {
-        candidates.push({ kind: 'map', plotNo: Number(m[1]), file: file });
-      } else if (/\b(deed|sale deed|agreement|conveyance)\b/i.test(name) &&
-          (m = /\bPlot\s*#?\s*(\d{1,2})\b/i.exec(name))) {
-        candidates.push({ kind: 'document', plotNo: Number(m[1]), file: file });
+    var layouts = DriveApp.getFolderById(layoutsId), deeds = DriveApp.getFolderById(deedsId);
+    var parents = deeds.getParents(), nested = false;
+    while (parents.hasNext()) if (parents.next().getId() === layoutsId) nested = true;
+    if (!nested) backendError_('FOLDER_MISMATCH', 'The deeds folder must be a direct child of the designated layouts folder.');
+    var candidates = [], skipped = 0;
+    var imageFiles = layouts.getFiles();
+    while (imageFiles.hasNext()) {
+      var img = imageFiles.next(), match = /^Plot\s*#?\s*(\d{1,3})\.(png|jpg|jpeg|webp)$/i.exec(img.getName());
+      if (!match || !/^image\/(png|jpeg|webp)$/.test(img.getMimeType())) continue;
+      candidates.push({ kind: 'map', plotNo: Number(match[1]), file: img });
+    }
+    var deedFiles = deeds.getFiles();
+    while (deedFiles.hasNext()) {
+      var pdf = deedFiles.next();
+      if (pdf.getMimeType() !== 'application/pdf' || !/\.pdf$/i.test(pdf.getName())) { skipped++; continue; }
+      var explicit = nisargPlotNosFromDeedName_(pdf.getName());
+      var override = overrides[pdf.getId()];
+      if (override && explicit.length && (override.length !== explicit.length || explicit.some(function(n) { return override.indexOf(n) < 0; }))) {
+        backendError_('FOLDER_MISMATCH', 'A private override conflicts with an explicit plot number in a deed filename.');
       }
+      var plotNumbers = override || explicit;
+      if (!plotNumbers.length) { skipped++; continue; }
+      plotNumbers.forEach(function(plotNo) {
+        candidates.push({ kind: 'document', plotNo: plotNo, file: pdf });
+      });
     }
     var actor = internalOwner_(properties, false), now = new Date().toISOString();
-    var added = 0, skipped = 0;
-    candidates.forEach(function(c) {
-      var file = c.file, plot = snapshot.plots.find(function(p) { return p[0] === c.plotNo; });
-      if (!plot || file.isTrashed()) { skipped++; return; }
-      var mime = file.getMimeType();
-      if (c.kind === 'map' && !/^image\/(png|jpeg|webp)$/.test(mime)) { skipped++; return; }
-      var identifier = 'drive-' + file.getId().replace(/[^a-zA-Z0-9_-]/g,'');
-      if (snapshot.documents.some(function(d) { return d.id === identifier; })) return;
-      if (c.kind === 'map' && snapshot.documents.some(function(d) { return d.plotNo === c.plotNo && d.kind === 'map' && !d.archived; })) {
-        // Do not override a drawing already attached by a user.
+    var added = 0, modifiedPlots = Object.create(null);
+    candidates.forEach(function(candidate) {
+      var file = candidate.file, plotNo = candidate.plotNo;
+      var row = snapshot.plots.find(function(p) { return p[0] === plotNo; });
+      if (!row || file.isTrashed()) { skipped++; return; }
+      // Keep documents private. Do not change permissions as a side effect.
+      var sharing = file.getSharingAccess();
+      if (sharing === DriveApp.Access.ANYONE || sharing === DriveApp.Access.ANYONE_WITH_LINK) {
+        backendError_('PUBLIC_FILE', 'A drawing or deed is publicly accessible; restrict its Drive sharing before indexing.');
+      }
+      var url = file.getUrl();
+      var duplicate = snapshot.documents.some(function(d) {
+        return d.plotNo === plotNo && d.kind === candidate.kind && !d.archived &&
+          ((d.fileId && d.fileId === file.getId()) || d.url === url);
+      });
+      if (duplicate) return;
+      if (candidate.kind === 'map' && snapshot.documents.some(function(d) {
+        return d.plotNo === plotNo && d.kind === 'map' && !d.archived;
+      })) {
+        // Preserve an existing user-selected drawing.
         skipped++; return;
       }
-      // Larger PDFs remain secure Drive links because the managed-file reader
-      // has a 2 MiB limit. Their original ACL remains unchanged.
-      var managed = file.getSize() <= 2*1024*1024 && (mime === 'application/pdf' || /^image\//.test(mime));
+      var managed = file.getSize() <= 2 * 1024 * 1024;
+      var recordId = 'drive-' + file.getId().replace(/[^A-Za-z0-9_-]/g, '') + '-p' + plotNo;
+      if (snapshot.documents.some(function(d) { return d.id === recordId; })) {
+        backendError_('IMPORT_CONFLICT', 'A document association ID is already in use.');
+      }
       snapshot.documents.push({
-        id: identifier, plotNo: c.plotNo, kind: c.kind, name: file.getName(),
-        fileId: managed ? file.getId() : '', mimeType: managed ? mime : '',
-        url: file.getUrl(), archived: false, createdAt: now, updatedAt: now,
-        updatedBy: actor, provenance: 'existing-private-drive-folder'
+        id: recordId, plotNo: plotNo, kind: candidate.kind, name: file.getName(),
+        fileId: managed ? file.getId() : '', mimeType: managed ? file.getMimeType() : '',
+        url: url, archived: false, createdAt: now, updatedAt: now,
+        updatedBy: actor, provenance: 'approved-layouts-and-deeds-folders'
       });
+      modifiedPlots[plotNo] = true;
       added++;
     });
-    // Preserve existing unlinked files; update each affected plot's P-column
-    // document index only after validating the entire planned snapshot.
-    var changedPlotNumbers = Object.create(null);
-    snapshot.documents.forEach(function(d) { if (d.provenance === 'existing-private-drive-folder') changedPlotNumbers[d.plotNo] = true; });
-    Object.keys(changedPlotNumbers).forEach(function(no) {
-      var plotNo = Number(no), row = snapshot.plots.find(function(p) { return p[0] === plotNo; });
-      var references = snapshot.documents.filter(function(d) { return d.plotNo === plotNo && !d.archived; }).map(function(d) {
+    Object.keys(modifiedPlots).forEach(function(key) {
+      var plotNo = Number(key), row = snapshot.plots.find(function(p) { return p[0] === plotNo; });
+      var refs = snapshot.documents.filter(function(d) {
+        return d.plotNo === plotNo && !d.archived;
+      }).map(function(d) {
         return { id: d.id, name: d.name, url: d.url, fileId: d.fileId,
           mimeType: d.mimeType, kind: d.kind };
       });
-      row[15] = JSON.stringify(references);
+      row[15] = JSON.stringify(refs);
       if (row[15].length > 45000) backendError_('INVALID_REQUEST', 'Too many attachments for a plot.');
     });
     NisargEngine.validateSnapshot(snapshot);
-    if (NisargEngine.discrepancies(snapshot).length) backendError_('IMPORT_REVIEW', 'An inconsistent starting ledger was detected.');
+    if (NisargEngine.discrepancies(snapshot).length) backendError_('IMPORT_REVIEW', 'Inconsistent receipts found: no document index was saved.');
     if (!added) return { ok: true, added: 0, skipped: skipped };
-    var inputHash = digest_(stable_(candidates.map(function(c) { return [c.plotNo,c.kind,c.file.getId()]; })));
-    var result = commit_(config, loaded, snapshot, {
+    var inputHash = digest_(stable_(candidates.map(function(item) {
+      return [item.plotNo, item.kind, item.file.getId()];
+    })));
+    var state = commit_(config, loaded, snapshot, {
       id: 'drive-index-' + Utilities.getUuid(), hash: inputHash,
       operation: 'existing-drive.index', actor: actor, now: now,
-      reason: 'Link existing private plot dimension images and deed files without changing Drive sharing'
+      reason: 'Link only private plot images and deed PDFs from the two approved folders'
     });
-    return { ok: true, added: added, skipped: skipped, revision: result.revision };
+    return { ok: true, added: added, skipped: skipped, revision: state.revision };
   });
 }
