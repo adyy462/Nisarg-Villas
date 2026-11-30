@@ -40,5 +40,5 @@ jobs:
           git diff --exit-code -- apps-script/Engine.gs
       - name: Check Apps Script installability
         run: |
-          node --check apps-script/Code.gs
-          node --check apps-script/HistoricalImport.gs
+          node --input-type=commonjs --check < apps-script/Code.gs
+          node --input-type=commonjs --check < apps-script/HistoricalImport.gs
