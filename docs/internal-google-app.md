@@ -98,9 +98,24 @@ The owner-only migration helper is `apps-script/HistoricalImport.gs`. **The help
 
 ## Original Google Drive plot drawings and deeds
 
-Use `nisargIndexExistingPlotDocuments` from the same optional helper, after setting the `REFERENCE_FOLDER_ID` Script Property to the reviewed private drawings folder. The owner-run helper matches only unambiguous `Plot N.png` / image titles and filenames combining `Plot N` with deed, sale deed, conveyance, or agreement. It does not public-share files or overwrite existing user-managed map associations. Matching small images and PDFs preview securely through the existing application; large legal PDFs remain private Drive links subject to the user's Drive permissions. Review ambiguous file names manually and associate them through the app's document editor.
+The user-designated allowed Drive folders have been verified:
 
-Users must have access to the underlying Drive files to open external links. Do **not** set the folder or deeds to `Anyone with the link` to make previews work.
+- `REFERENCE_FOLDER_ID`: `1j---eVWj3O5c4a-FirCiSrXtWFBrpqRZ` — **Villa Plots Layouts**. Individual plot drawings are direct files in this folder.
+- `DEEDS_FOLDER_ID`: `1nAkJkG-EEGAiVr6gAA_GPZ0PcGL5ZqLI` — **DEEDS**, verified as a direct child of Villa Plots Layouts. Five sale-deed PDFs are direct children of this folder.
+
+The approved indexer `nisargIndexExistingPlotDocuments` scans **only** direct image files in the first folder and direct PDFs in the second folder. It checks the exact folder-parent relationship before saving. It does not recursively scan Drive, search all files, expose outside files, or change sharing permissions. A public-file sharing configuration halts indexing.
+
+Verified deed associations from actual filenames:
+
+- `Plot_No_22_Sale_Deed_DRAFT FINAL.pdf` -> Plot **22**.
+- `Sale Deed - Plot No 23 & 24.pdf` -> **both** Plots **23 and 24**; one private file may have two plot associations.
+- `Plot no 15 - Anupama Manvendra Vairat.pdf` -> Plot **15**.
+- `Plot No 18.pdf` -> Plot **18**.
+- `Dr. Pradyumna Vairat sale deed docs.pdf` -> **needs explicit approval**: the filename has no plot number. The Plot Master shows Dr Pradyumna Vairat in Plot 8, but do not infer a legal document association from a person-name match without approval. Once verified, configure `DEEDS_PLOT_OVERRIDES_JSON` in private Script Properties as a file-ID-to-plot-array mapping.
+
+**Important:** These folder limits are explicitly enforced for the indexing helper; they do **not** themselves narrow OAuth scopes. Before deploying to other users, also review all existing document-upload and file-read functions in the current live Apps Script. Enforce server-side folder allowlisting for all document access, move the configured upload destination inside the designated folder, and confirm the existing app cannot open documents outside those paths. Do not replace live `Code.gs` without comparing its latest editor version to the proposed source.
+
+The app's managed-file reader currently supports files up to 2 MiB. Larger legal deed PDFs must be opened by a Drive link with appropriate Google permissions, not inlined in the app until a separate safe large-file preview is implemented. Do not set the deeds folder to "Anyone with the link". Keep original files in Drive; store only references in `App Documents`.
 
 ## Additional password gate and staff access
 
