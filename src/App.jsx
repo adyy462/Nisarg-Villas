@@ -5,6 +5,7 @@ import { Button, Money, StatusBadge, Modal, EmptyState } from './shared.jsx';
 import { Overview, PlotDirectory, Enquiries, Expenditure, Reports } from './SecondaryViews.jsx';
 import { PlotWorkspace, CreatePlot } from './PlotWorkspace.jsx';
 import { useWorkspace } from './useWorkspace.js';
+import { INTERNAL_APP, hasWorkspaceUnlock, unlockWorkspace, lockWorkspace } from './workspace-transport.js';
 
 const NAVIGATION = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -122,6 +123,35 @@ function SaveRecoveryNotice({ pending, saving, loading, connected, onRecover, on
   return <section className="note-card" role="status" aria-live="polite"><h3>{pending.acknowledged ? 'The save is confirmed; recovery cleanup is pending' : 'Confirm the previous save'}</h3><p>{pending.acknowledged ? 'The Sheet confirmed this change. Retry recovery to finish clearing its browser record before starting another save.' : 'The app kept the original submission because its result has not been confirmed. Retry that submission before making another change; it uses the same request so a completed save is not recorded twice. Keep this tab open until the result is confirmed.'}</p>{pending.sourceMatches === false && <p className="form-error">This pending save belongs to a different workbook or environment. Reconnect to its original workspace before recovering it.</p>}<Button icon={RefreshCw} variant="primary" disabled={loading || !connected || pending.sourceMatches === false} onClick={onRecover}>Retry and confirm previous save</Button></section>;
 }
 
+function WorkspacePasswordGate({ onUnlocked }) {
+  const [password, setPassword] = useState('');
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async event => {
+    event.preventDefault();
+    if (working) return;
+    setWorking(true); setError('');
+    try {
+      await unlockWorkspace(password);
+      setPassword('');
+      onUnlocked();
+    } catch (failure) { setError(failure?.message || 'Could not unlock the workspace.'); }
+    finally { setWorking(false); }
+  };
+  return <div className="nv-app" style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24, background: '#f2f7f4' }}>
+    <form onSubmit={submit} aria-label="Unlock Nisarg Villas" style={{ maxWidth: 420, width: '100%', background: '#fff', padding: 32, borderRadius: 18, boxShadow: '0 12px 40px rgba(12,50,38,.13)' }}>
+      <div className="brand-mark" style={{ marginBottom: 18 }}>N<span>V</span></div>
+      <h1 style={{ marginBottom: 8 }}>Unlock Nisarg Villas</h1>
+      <p className="text-muted" style={{ marginBottom: 20 }}>Sign in with your approved Google account, then enter the workspace password to access plot and payment records.</p>
+      <label htmlFor="nisarg-workspace-password" style={{ display: 'block', marginBottom: 8, fontWeight: 700 }}>Workspace password</label>
+      <input id="nisarg-workspace-password" type="password" autoComplete="off" required minLength={1} maxLength={128} value={password} onChange={event => setPassword(event.target.value)} style={{ boxSizing: 'border-box', width: '100%', border: '1px solid #bbcfc5', borderRadius: 8, padding: '12px 14px', marginBottom: 15 }} />
+      {error && <p role="alert" className="form-error">{error}</p>}
+      <Button type="submit" variant="primary" disabled={working || !password}>{working ? 'Checking…' : 'Unlock workspace'}</Button>
+      <p className="text-muted" style={{ fontSize: 12, marginTop: 18 }}>This second lock does not replace your Google account sign-in. It expires automatically after inactivity.</p>
+    </form>
+  </div>;
+}
+
 export default function App() {
   const { state: snapshot, loading, error: failure, saving, refresh, mutate, pendingSave, recoverPending, discardRecoveredDraft, storageError } = useWorkspace();
   const [activeTab, setActiveTab] = useState('schedules');
@@ -130,6 +160,7 @@ export default function App() {
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [toast, setToast] = useState('');
+  const [unlocked, setUnlocked] = useState(() => !INTERNAL_APP || hasWorkspaceUnlock());
   const error = typeof failure === 'string' ? failure : failure?.message || '';
   const allPlots = snapshot?.plots || [];
   const plots = allPlots.filter(plot => includeArchived || !plot.archived);
@@ -162,9 +193,10 @@ export default function App() {
     downloadFile(`nisarg-villas-ledger-${localDate()}.csv`, '\uFEFF' + csv, 'text/csv;charset=utf-8');
   };
   const connectionLabel = saving ? 'Saving to Sheet…' : pendingSave ? 'Save needs confirmation' : loading ? 'Reading Sheet…' : error ? snapshot ? 'Connection needs attention' : 'Connection issue' : snapshot ? 'Sheet connected' : 'Not connected';
+  if (INTERNAL_APP && !unlocked) return <WorkspacePasswordGate onUnlocked={() => { setUnlocked(true); Promise.resolve(refresh()).catch(() => {}); }} />;
   return <div className="nv-app">
     <aside className="sidebar"><div className="brand"><div className="brand-mark">N<span>V</span></div><div><span className="brand-name">NISARG VILLAS</span><span className="brand-caption">LAND & PAYMENTS</span></div></div><div className="workspace-pill"><span className="workspace-dot" /><span>Nisarg Villas · Plot Master</span></div><div className="nav-section-label">WORKSPACE</div><nav className="nav-items" aria-label="Main navigation">{NAVIGATION.map(({ id, label, icon: Icon }) => <button key={id} type="button" className={`nav-item ${activeTab === id ? 'active' : ''}`} aria-label={label} aria-current={activeTab === id ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={19} /><span className="nav-label">{label}</span>{snapshot && id === 'plots' && <span className="nav-count">{plots.length}</span>}{snapshot && id === 'schedules' && <span className="nav-count">{totals.clientCount}</span>}</button>)}</nav><div className="sidebar-bottom"><div className="connection-card"><div><ShieldCheck size={18} /><span>Connected workspace</span></div><p>Plot records, payments and project ledgers saved to Google Sheets.</p><button type="button" onClick={() => setConnectionOpen(true)}>View data connection</button></div><button type="button" className="nav-item" aria-label="Settings and data connection" onClick={() => setConnectionOpen(true)}><Settings2 size={18} /><span className="nav-label">Settings & data</span></button><div className="sidebar-source">Nisarg Villas<br /><span>Project management workspace</span></div></div></aside>
-    <div className="app-main"><header className="topbar"><div className="breadcrumbs"><span>Workspace</span><ChevronRight size={14} /><strong>{NAVIGATION.find(item => item.id === activeTab).label}</strong></div><div className="topbar-actions"><span className="local-status"><ShieldCheck size={15} />Protected workspace</span><button type="button" className="connection-pill" onClick={() => setConnectionOpen(true)}><Link2 size={15} /><span>{connectionLabel}</span></button></div></header><main className="page-content">
+    <div className="app-main"><header className="topbar"><div className="breadcrumbs"><span>Workspace</span><ChevronRight size={14} /><strong>{NAVIGATION.find(item => item.id === activeTab).label}</strong></div><div className="topbar-actions"><span className="local-status"><ShieldCheck size={15} />Protected workspace</span>{INTERNAL_APP && <button type="button" className="connection-pill" onClick={() => { lockWorkspace(); window.location.reload(); }} aria-label="Lock Nisarg Villas">Lock app</button>}<button type="button" className="connection-pill" onClick={() => setConnectionOpen(true)}><Link2 size={15} /><span>{connectionLabel}</span></button></div></header><main className="page-content">
       <div className="page-heading"><div><span className="eyebrow">NISARG VILLAS</span><h1>{HEADINGS[activeTab][0]}</h1><p>{HEADINGS[activeTab][1]}</p></div><div className="heading-actions"><Button icon={RefreshCw} onClick={refreshData} disabled={loading || saving}>{loading ? 'Reading…' : 'Refresh'}</Button>{activeTab === 'schedules' && writable && <Button icon={Plus} variant="primary" onClick={() => setCreateOpen(true)}>New plot</Button>}{activeTab === 'reports' && snapshot && <Button icon={Printer} onClick={() => window.print()}>Print report</Button>}</div></div>
       {snapshot?.source?.environment === 'test' && <div className="notice-strip"><ShieldCheck size={18} /><span>Test workspace — changes are saved to the test workbook, separate from production records.</span></div>}
       <SaveRecoveryNotice pending={pendingSave} saving={saving} loading={loading} connected={Boolean(snapshot)} onRecover={recoverSave} onDismiss={dismissRecoveredDraft} />
