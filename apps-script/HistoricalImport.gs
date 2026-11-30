@@ -28,7 +28,7 @@ function nisargImportHistoricalReceiptsFromStaging() {
       backendError_('IMPORT_REVIEW', 'The review expects the complete historical receipt staging, not a partial paste.');
     }
     var previously = loaded.operations.find(function(op) { return op.id === 'import-historical-20261130' && op.kind === 'receipt'; });
-    var inputHash = digest_(stable_(sourceRows));
+    var inputHash = digest_(stable_(sourceRows)); // Retained stable source hash for idempotent migration.
     if (previously) {
       if (previously.payloadHash !== inputHash) backendError_('IMPORT_CONFLICT', 'This migration ID was already committed with different staging data.');
       return { ok: true, alreadyImported: true, count: 0, revision: loaded.revision };
@@ -105,6 +105,63 @@ function nisargImportHistoricalReceiptsFromStaging() {
     var eleven = snapshot.plots.find(function(row) { return row[0] === 11; });
     var flag = 'Excel review: additional cash row 142 dated 22 May 2026, Rs 5,00,000 remains UNPOSTED as instructed; edit only after reconciliation.';
     if (eleven[19].indexOf(flag) < 0) eleven[19] = [eleven[19], flag].filter(Boolean).join('\n');
+    // Import the separate Plot 11 payout (not buyer-receipt) ledger.
+    var payoutTable = Sheets.Spreadsheets.Values.get(config.spreadsheetId,
+      "'Plot 11 Payouts'!A1:G30", { valueRenderOption: 'UNFORMATTED_VALUE' }).values || [];
+    var payoutHeader = ['Record ID','Plot','Ledger','Date','Amount INR','Source Excel Row','Note'];
+    if (!payoutTable.length || payoutHeader.some(function(h, i) { return payoutTable[0][i] !== h; })) {
+      backendError_('IMPORT_SCHEMA', 'The separate Plot 11 payout staging table is missing or changed.');
+    }
+    var payoutCount = 0;
+    payoutTable.slice(1).filter(function(row) { return row[0]; }).forEach(function(row) {
+      var ledger = row[2] === 'Primary payout' ? 'payoutPrimary' :
+        row[2] === 'Secondary payout' ? 'payoutSecondary' : '';
+      if (Number(row[1]) !== 11 || !ledger) backendError_('IMPORT_SCHEMA', 'Unexpected payout entry.');
+      var item = NisargEngine.validatePayload('payment.save', {
+        id: String(row[0]), plotNo: 11, ledger: ledger, date: String(row[3]),
+        mode: 'Cash', amount: Number(row[4]), reference: 'Excel row ' + String(row[5]),
+        note: String(row[6] || '') + ' — payout, not incoming buyer receipt'
+      });
+      if (snapshot.transactions.some(function(t) { return t.id === item.id; })) {
+        backendError_('IMPORT_CONFLICT', 'A payout entry ID already exists.');
+      }
+      snapshot.transactions.push(Object.assign({}, item, { status: 'active',
+        createdAt: now, updatedAt: now, updatedBy: actor,
+        provenance: 'excel-2026-11-30-payout' }));
+      payoutCount++;
+    });
+    if (payoutCount !== 12) backendError_('IMPORT_REVIEW', 'Expected 12 payout entries, including secondary entries.');
+    snapshot.plotDetails.find(function(d) { return d.plotNo === 11; }).payoutSubLedger =
+      { title: 'PAID TO SANJAY NALAWADE AGAINST PLOT 11' };
+
+    // Grouped buyer references are stored as SEPARATE reconciliation metadata.
+    // These are not dated primary payments and do not affect Nisarg receipts.
+    var resale = NisargEngine.validatePayload('ledger.configure', {
+      plotNo: 16, resaleData: {
+        buyer: 'HEMANT SHAH', total: 7250000, rate: 2097,
+        jointAccountCheque: 2250000, dmbCash: 5000000,
+        summaryNote: 'Historical resale of Plot 16. Source Excel buyer block 150-160 combines multiple plots; receipt dates are not allocated without confirmation.'
+      }
+    });
+    snapshot.plotDetails.find(function(d) { return d.plotNo === 16; }).resaleData = resale.resaleData;
+
+    var cross = NisargEngine.validatePayload('ledger.configure', {
+      plotNo: 29, avinyaCrossAccount: {
+        note: 'Nisarg Villas Plot 29 and Avinya Phase I Plot 2 combined balance according to uploaded Excel. This does not add primary receipts.',
+        rows: [
+          { id: 'cross-nisarg-29', project: 'Nisarg Villas Plot 29', chqBal: 0, cashBal: 1425000, totalBal: 1425000 },
+          { id: 'cross-avinya-2', project: 'Avinya Phase I Plot 2', chqBal: 3000000, cashBal: 3650000, totalBal: 6650000 },
+          { id: 'cross-combined', project: 'Combined total balance', chqBal: 3000000, cashBal: 5075000, totalBal: 8075000, isTotal: true }
+        ]
+      }
+    });
+    snapshot.plotDetails.find(function(d) { return d.plotNo === 29; }).avinyaCrossAccount = cross.avinyaCrossAccount;
+
+    var sharedNote = 'Latest Excel 2026-11-30: dates in this shared buyer schedule are not attributed to individual plots. Existing plot summary/opening balances remain authoritative; edit allocations when evidence is available.';
+    [16,18,20,23,24,29].forEach(function(number) {
+      var row = snapshot.plots.find(function(p) { return p[0] === number; });
+      if (row && row[19].indexOf(sharedNote) < 0) row[19] = [row[19], sharedNote].filter(Boolean).join('\\n');
+    });
     NisargEngine.validateSnapshot(snapshot);
     var mismatch = NisargEngine.discrepancies(snapshot);
     if (mismatch.length) backendError_('IMPORT_REVIEW', 'Receipts would change recorded totals for plots: ' + mismatch.join(', '));
@@ -115,7 +172,7 @@ function nisargImportHistoricalReceiptsFromStaging() {
       operation: 'historical.excel.import', actor: actor, now: now,
       reason: 'Historical itemization from latest user Excel; primary totals unchanged'
     });
-    return { ok: true, count: importCount, undatedRetained: otherCount,
+    return { ok: true, count: importCount, payouts: payoutCount, undatedRetained: otherCount,
       flaggedUnposted: reviewCount, revision: result.revision };
   });
 }
