@@ -42,3 +42,15 @@ jobs:
         run: |
           node --input-type=commonjs --check < apps-script/Code.gs
           node --input-type=commonjs --check < apps-script/HistoricalImport.gs
+      - name: Package Apps Script files for owner-reviewed manual deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: nisarg-villas-google-app-release
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            apps-script/Code.gs
+            apps-script/Engine.gs
+            apps-script/HistoricalImport.gs
+            apps-script/Index.html
+            apps-script/appsscript.json
